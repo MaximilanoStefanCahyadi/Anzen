@@ -9,7 +9,7 @@ An intelligent, real-time IoT security system featuring dual-mode authentication
 ### 1. Hardware Connections
 The hardware setup consists of a Raspberry Pi acting as the main controller. It is connected via USB to a webcam and connects directly to a 5V relay module via its GPIO header pins. The relay controls the high-current electrical circuit from the 3S battery to the solenoid.
 
-![Hardware Ecosystem Diagram](./assets/hardware_diagram.png)
+![Hardware Ecosystem Diagram](./assets/hardware_diagram.jpeg)
 
 ### 2. Software Architecture
 The system is divided into three primary software modules synchronized in real-time through a centralized Firebase database.
