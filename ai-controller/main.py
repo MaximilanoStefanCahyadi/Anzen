@@ -15,11 +15,31 @@ import os
 import queue
 import re
 import secrets
+import signal
 import statistics
+import sys
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
+
+# systemd: jalankan dari folder skrip (path relatif) & log langsung muncul di journalctl
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+sys.stdout.reconfigure(line_buffering=True)
+
+# Jendela preview hanya jika ada display; ANZEN_HEADLESS=1 memaksa tanpa jendela
+SHOW_WINDOW = os.environ.get("ANZEN_HEADLESS") != "1" and bool(
+    os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+)
+
+
+def _stop(signum, _frame):
+    print(f"[SYSTEM] Sinyal {signum} diterima, menghentikan program...")
+    raise SystemExit(0)
+
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
 
 import cv2
 import face_recognition
@@ -859,362 +879,384 @@ load_faces_from_local()
 # ==========================================
 # KAMERA & HEALTH LOOP
 # ==========================================
-print("[INFO] Mencari alamat kamera yang valid...")
 cap = None
-for i in range(4):
-    temp_cap = cv2.VideoCapture(i, cv2.CAP_V4L2)
-    if temp_cap.isOpened():
-        ret, _ = temp_cap.read()
-        if ret:
-            cap = temp_cap
-            print(f"[SUCCESS] Kamera aktif di /dev/video{i}!")
-            break
-    temp_cap.release()
-
-if cap is None:
-    print("[ERROR] Tidak ada satupun kamera yang memberikan gambar. Periksa kabel USB!")
-    cap = cv2.VideoCapture(0)
-
-cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-print("[INFO] Sistem AI siap. Menunggu wajah atau QR Code...")
+db_listener = None
+db_listener_commands = None
 
 
-def health_loop():
-    while True:
+def cleanup():
+    # Sinyal kedua tidak boleh memotong cleanup
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # 1. Relay dulu: tunggu thread buka pintu yang sedang jalan selesai (ia mematikan relay
+    #    sendiri), lalu tahan lock agar tidak ada pembukaan baru, matikan & rilis.
+    relay_lock.acquire(timeout=RELAY_HOLD_TIME + 2)
+    if relay_pintu is not None:
         try:
-            ref_health.set({
-                "last_seen": int(time.time() * 1000),
-                "camera_active": cap.isOpened(),
-                "relay_active": relay_pintu is not None,
-                "qr_enabled": QR_ENABLED,
-            })
-        except Exception:
-            pass
-        time.sleep(HEALTH_PING_INTERVAL)
-
-
-threading.Thread(target=health_loop, daemon=True).start()
-
-db_listener = ref_queue.listen(handle_new_registration)
-db_listener_commands = ref_commands.listen(handle_door_commands)
-
-
-# ==========================================
-# STATE LOOP UTAMA
-# ==========================================
-cooldown = False
-cooldown_time = 0.0
-face_timers = {}
-frame_counter = 0
-qr_feedback = None
-liveness_session = None
-liveness_fail_times = []
-face_locked_until = 0.0
-cached_face_data = []
-
-while True:
-    # 1. BACA FRAME
-    success, img = cap.read()
-    if not success:
-        print("[ERROR] Gagal membaca frame kamera. Keluar...")
-        break
-    frame_counter += 1
-
-    # 2. INISIALISASI BENDERA AKSES
-    perintah_buka = False
-    metode_akses = ""
-    nama_akses = ""
-    koordinat_wajah = None
-    qr_claim = None
-
-    # 3. KONDISI A: PERINTAH BUKA DARI WEB
-    if remote_open_ts:
-        if time.time() - remote_open_ts > REMOTE_PENDING_MAX:
-            print("[CLOUD] ⏭️  Perintah BUKA remote kedaluwarsa saat menunggu cooldown.")
-            remote_open_ts = 0.0
-        elif not cooldown:
-            perintah_buka = True
-            metode_akses = "Remote Web Override"
-            nama_akses = "Admin"
-            remote_open_ts = 0.0
-
-    # 4. KONDISI B: QR CODE
-    try:
-        ok, g_name, claim, bbox = qr_result_q.get_nowait()
-    except queue.Empty:
-        pass
-    else:
-        if ok and (cooldown or perintah_buka):
-            print("[QR] ⚠️  Pintu sedang sibuk — klaim dibatalkan, silakan scan ulang.")
-            threading.Thread(target=release_token, args=(claim,), daemon=True).start()
-            qr_feedback = (bbox, "PINTU SIBUK", (0, 165, 255), time.time() + 2)
-        elif ok:
-            perintah_buka = True
-            metode_akses = "QR Guest Pass"
-            nama_akses = g_name
-            qr_claim = claim
-            qr_feedback = (bbox, f"VALID: {g_name}", (0, 255, 0), time.time() + 2)
-        else:
-            qr_feedback = (bbox, "AKSES DITOLAK", (0, 0, 255), time.time() + 2)
-
-    if not perintah_buka and not cooldown and QR_ENABLED:
-        qr_token, qr_bbox = scan_qr_from_frame(img)
-        if qr_token:
-            print(f"\n[QR] 🔍 QR terdeteksi: '{qr_token}'")
+            relay_pintu.off()
+            relay_pintu.close()
+            print("[INFO] Relay GPIO dimatikan dan dirilis.")
+        except Exception as e:
+            print(f"[ERROR] Gagal mematikan relay saat keluar: {e}")
+    if cap is not None:
+        cap.release()
+    if SHOW_WINDOW:
+        cv2.destroyAllWindows()
+    for listener in (db_listener, db_listener_commands):
+        if listener is not None:
             try:
-                qr_request_q.put_nowait((qr_token, qr_bbox))
-                qr_feedback = (qr_bbox, "Memvalidasi...", (255, 165, 0), time.time() + 10)
-            except queue.Full:
-                print("[QR] ⏳ Masih memvalidasi QR sebelumnya, scan ulang sebentar lagi.")
+                listener.close()
+            except Exception as e:
+                print(f"[ERROR] Gagal menutup listener Firebase: {e}")
+    print("[SYSTEM] Program dihentikan. Sampai jumpa!")
 
-    if qr_feedback and qr_feedback[0] and time.time() < qr_feedback[3]:
-        x, y, w, h = qr_feedback[0]
-        cv2.rectangle(img, (x, y), (x + w, y + h), qr_feedback[2], 3)
-        cv2.putText(
-            img,
-            qr_feedback[1],
-            (x, max(15, y - 10)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            qr_feedback[2],
-            2,
-        )
 
-    # 5a. LIVENESS CHALLENGE (diproses setiap frame saat aktif)
-    if liveness_session is not None and (cooldown or perintah_buka):
-        print("[LIVENESS] ⏹️  Challenge dibatalkan (pintu sedang dipakai metode lain).")
-        liveness_session = None
-        face_timers.clear()
+try:
+    print("[INFO] Mencari alamat kamera yang valid...")
+    for i in range(4):
+        temp_cap = cv2.VideoCapture(i, cv2.CAP_V4L2)
+        if temp_cap.isOpened():
+            ret, _ = temp_cap.read()
+            if ret:
+                cap = temp_cap
+                print(f"[SUCCESS] Kamera aktif di /dev/video{i}!")
+                break
+        temp_cap.release()
 
-    if liveness_session is not None:
-        outcome = process_liveness(img, liveness_session)
-        if outcome == "passed":
-            print(f"[LIVENESS] ✅ Lolos: {liveness_session.name}")
-            perintah_buka = True
-            metode_akses = "Face ID + Liveness"
-            nama_akses = liveness_session.name
-            x1, y1, x2, y2 = liveness_session.box
-            koordinat_wajah = (y1, x2, y2, x1)
+    if cap is None:
+        print("[ERROR] Tidak ada satupun kamera yang memberikan gambar. Periksa kabel USB!")
+        sys.exit(1)
+
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    print("[INFO] Sistem AI siap. Menunggu wajah atau QR Code...")
+
+
+    def health_loop():
+        last_err = 0.0
+        while True:
+            try:
+                ref_health.set({
+                    "last_seen": int(time.time() * 1000),
+                    "camera_active": cap.isOpened(),
+                    "relay_active": relay_pintu is not None,
+                    "qr_enabled": QR_ENABLED,
+                })
+            except Exception as e:
+                if time.monotonic() - last_err >= 60:
+                    print(f"[WARNING] Health ping gagal: {e}")
+                    last_err = time.monotonic()
+            time.sleep(HEALTH_PING_INTERVAL)
+
+
+    threading.Thread(target=health_loop, daemon=True).start()
+
+    db_listener = ref_queue.listen(handle_new_registration)
+    db_listener_commands = ref_commands.listen(handle_door_commands)
+
+
+    # ==========================================
+    # STATE LOOP UTAMA
+    # ==========================================
+    cooldown = False
+    cooldown_time = 0.0
+    face_timers = {}
+    frame_counter = 0
+    qr_feedback = None
+    liveness_session = None
+    liveness_fail_times = []
+    face_locked_until = 0.0
+    cached_face_data = []
+
+    while True:
+        # 1. BACA FRAME
+        success, img = cap.read()
+        if not success:
+            print("[ERROR] Gagal membaca frame kamera. Keluar...")
+            sys.exit(1)
+        frame_counter += 1
+
+        # 2. INISIALISASI BENDERA AKSES
+        perintah_buka = False
+        metode_akses = ""
+        nama_akses = ""
+        koordinat_wajah = None
+        qr_claim = None
+
+        # 3. KONDISI A: PERINTAH BUKA DARI WEB
+        if remote_open_ts:
+            if time.time() - remote_open_ts > REMOTE_PENDING_MAX:
+                print("[CLOUD] ⏭️  Perintah BUKA remote kedaluwarsa saat menunggu cooldown.")
+                remote_open_ts = 0.0
+            elif not cooldown:
+                perintah_buka = True
+                metode_akses = "Remote Web Override"
+                nama_akses = "Admin"
+                remote_open_ts = 0.0
+
+        # 4. KONDISI B: QR CODE
+        try:
+            ok, g_name, claim, bbox = qr_result_q.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            if ok and (cooldown or perintah_buka):
+                print("[QR] ⚠️  Pintu sedang sibuk — klaim dibatalkan, silakan scan ulang.")
+                threading.Thread(target=release_token, args=(claim,), daemon=True).start()
+                qr_feedback = (bbox, "PINTU SIBUK", (0, 165, 255), time.time() + 2)
+            elif ok:
+                perintah_buka = True
+                metode_akses = "QR Guest Pass"
+                nama_akses = g_name
+                qr_claim = claim
+                qr_feedback = (bbox, f"VALID: {g_name}", (0, 255, 0), time.time() + 2)
+            else:
+                qr_feedback = (bbox, "AKSES DITOLAK", (0, 0, 255), time.time() + 2)
+
+        if not perintah_buka and not cooldown and QR_ENABLED:
+            qr_token, qr_bbox = scan_qr_from_frame(img)
+            if qr_token:
+                print(f"\n[QR] 🔍 QR terdeteksi: '{qr_token}'")
+                try:
+                    qr_request_q.put_nowait((qr_token, qr_bbox))
+                    qr_feedback = (qr_bbox, "Memvalidasi...", (255, 165, 0), time.time() + 10)
+                except queue.Full:
+                    print("[QR] ⏳ Masih memvalidasi QR sebelumnya, scan ulang sebentar lagi.")
+
+        if qr_feedback and qr_feedback[0] and time.time() < qr_feedback[3]:
+            x, y, w, h = qr_feedback[0]
+            cv2.rectangle(img, (x, y), (x + w, y + h), qr_feedback[2], 3)
+            cv2.putText(
+                img,
+                qr_feedback[1],
+                (x, max(15, y - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                qr_feedback[2],
+                2,
+            )
+
+        # 5a. LIVENESS CHALLENGE (diproses setiap frame saat aktif)
+        if liveness_session is not None and (cooldown or perintah_buka):
+            print("[LIVENESS] ⏹️  Challenge dibatalkan (pintu sedang dipakai metode lain).")
             liveness_session = None
             face_timers.clear()
-        elif outcome == "failed":
-            tnow = time.time()
-            x1, y1, x2, y2 = liveness_session.box
-            print(
-                f"\n[LIVENESS] 🚨 GAGAL ({liveness_session.fail_reason}) — "
-                f"kemungkinan spoofing atas: {liveness_session.name}"
-            )
-            push_log_async({
-                "name": liveness_session.name,
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "method": "Liveness Failed",
-                "reason": liveness_session.fail_reason,
-                "snapshot": get_base64_face(img, y1, x2, y2, x1),
-            })
-            cooldown = True
-            cooldown_time = tnow
-            liveness_fail_times.append(tnow)
-            liveness_fail_times[:] = [
-                t for t in liveness_fail_times if tnow - t <= LIVENESS_LOCK_WINDOW
-            ]
-            if len(liveness_fail_times) >= LIVENESS_MAX_FAILS:
-                face_locked_until = tnow + LIVENESS_LOCK_DURATION
-                liveness_fail_times.clear()
+
+        if liveness_session is not None:
+            outcome = process_liveness(img, liveness_session)
+            if outcome == "passed":
+                print(f"[LIVENESS] ✅ Lolos: {liveness_session.name}")
+                perintah_buka = True
+                metode_akses = "Face ID + Liveness"
+                nama_akses = liveness_session.name
+                x1, y1, x2, y2 = liveness_session.box
+                koordinat_wajah = (y1, x2, y2, x1)
+                liveness_session = None
+                face_timers.clear()
+            elif outcome == "failed":
+                tnow = time.time()
+                x1, y1, x2, y2 = liveness_session.box
                 print(
-                    f"[LIVENESS] 🔒 Face ID dikunci {LIVENESS_LOCK_DURATION}s "
-                    "(terlalu banyak kegagalan). QR & remote tetap aktif."
+                    f"\n[LIVENESS] 🚨 GAGAL ({liveness_session.fail_reason}) — "
+                    f"kemungkinan spoofing atas: {liveness_session.name}"
                 )
                 push_log_async({
-                    "name": "SYSTEM",
+                    "name": liveness_session.name,
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "method": "Face Unlock Locked",
-                    "reason": f"{LIVENESS_MAX_FAILS} liveness failures",
-                    "snapshot": "",
+                    "method": "Liveness Failed",
+                    "reason": liveness_session.fail_reason,
+                    "snapshot": get_base64_face(img, y1, x2, y2, x1),
                 })
-            liveness_session = None
-            face_timers.clear()
-        elif outcome == "aborted":
-            print("[LIVENESS] ⏹️  Wajah hilang — challenge dibatalkan.")
-            liveness_session = None
-            face_timers.clear()
+                cooldown = True
+                cooldown_time = tnow
+                liveness_fail_times.append(tnow)
+                liveness_fail_times[:] = [
+                    t for t in liveness_fail_times if tnow - t <= LIVENESS_LOCK_WINDOW
+                ]
+                if len(liveness_fail_times) >= LIVENESS_MAX_FAILS:
+                    face_locked_until = tnow + LIVENESS_LOCK_DURATION
+                    liveness_fail_times.clear()
+                    print(
+                        f"[LIVENESS] 🔒 Face ID dikunci {LIVENESS_LOCK_DURATION}s "
+                        "(terlalu banyak kegagalan). QR & remote tetap aktif."
+                    )
+                    push_log_async({
+                        "name": "SYSTEM",
+                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "method": "Face Unlock Locked",
+                        "reason": f"{LIVENESS_MAX_FAILS} liveness failures",
+                        "snapshot": "",
+                    })
+                liveness_session = None
+                face_timers.clear()
+            elif outcome == "aborted":
+                print("[LIVENESS] ⏹️  Wajah hilang — challenge dibatalkan.")
+                liveness_session = None
+                face_timers.clear()
 
-    # 5b. KONDISI C: FACE RECOGNITION
-    if liveness_session is None and not perintah_buka and (frame_counter % FRAME_SKIP == 0):
-        small = cv2.resize(img, (0, 0), fx=0.25, fy=0.25)
-        rgb = np.ascontiguousarray(
-            cv2.cvtColor(small, cv2.COLOR_BGR2RGB)[:, :, :3], dtype=np.uint8
-        )
-        face_locs = face_recognition.face_locations(rgb, number_of_times_to_upsample=0)
-        face_encs = face_recognition.face_encodings(rgb, face_locs, model="small")
+        # 5b. KONDISI C: FACE RECOGNITION
+        if liveness_session is None and not perintah_buka and (frame_counter % FRAME_SKIP == 0):
+            small = cv2.resize(img, (0, 0), fx=0.25, fy=0.25)
+            rgb = np.ascontiguousarray(
+                cv2.cvtColor(small, cv2.COLOR_BGR2RGB)[:, :, :3], dtype=np.uint8
+            )
+            face_locs = face_recognition.face_locations(rgb, number_of_times_to_upsample=0)
+            face_encs = face_recognition.face_encodings(rgb, face_locs, model="small")
 
-        with known_lock:
-            enc_snap = list(known_face_encodings)
-            name_snap = list(known_face_names)
+            with known_lock:
+                enc_snap = list(known_face_encodings)
+                name_snap = list(known_face_names)
 
-        cached_face_data = []
-        names_this_frame = []
-        for enc, loc in zip(face_encs, face_locs):
-            y1, x2, y2, x1 = [v * 4 for v in loc]
-            if not enc_snap:
-                name = "UNKNOWN"
-            else:
-                distances = face_recognition.face_distance(enc_snap, enc)
-                best_idx = int(np.argmin(distances))
-                name = (
-                    name_snap[best_idx]
-                    if distances[best_idx] <= TOLERANCE
-                    else "UNKNOWN"
+            cached_face_data = []
+            names_this_frame = []
+            for enc, loc in zip(face_encs, face_locs):
+                y1, x2, y2, x1 = [v * 4 for v in loc]
+                if not enc_snap:
+                    name = "UNKNOWN"
+                else:
+                    distances = face_recognition.face_distance(enc_snap, enc)
+                    best_idx = int(np.argmin(distances))
+                    name = (
+                        name_snap[best_idx]
+                        if distances[best_idx] <= TOLERANCE
+                        else "UNKNOWN"
+                    )
+                cached_face_data.append((name, x1, y1, x2, y2))
+                names_this_frame.append(name)
+
+            for n in [k for k in list(face_timers) if k not in names_this_frame]:
+                face_timers.pop(n, None)
+
+        # 6. RENDER HASIL & KELOLA TIMER WAJAH
+        names_in_frame = []
+        for name, x1, y1, x2, y2 in (cached_face_data if liveness_session is None else []):
+            names_in_frame.append(name)
+
+            if name != "UNKNOWN":
+                cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(
+                    img, name, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2
                 )
-            cached_face_data.append((name, x1, y1, x2, y2))
-            names_this_frame.append(name)
+                if name not in face_timers:
+                    face_timers[name] = time.time()
+                else:
+                    elapsed = time.time() - face_timers[name]
+                    cv2.putText(
+                        img,
+                        f"Auth: {elapsed:.1f}s / {HOLD_TIME}s",
+                        (x1, y2 + 25),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6,
+                        (0, 255, 255),
+                        2,
+                    )
+                    if (
+                        elapsed >= HOLD_TIME
+                        and not cooldown
+                        and not perintah_buka
+                        and liveness_session is None
+                    ):
+                        if not LIVENESS_ENABLED:
+                            perintah_buka = True
+                            metode_akses = "Face ID"
+                            nama_akses = name
+                            koordinat_wajah = (y1, x2, y2, x1)
+                        elif time.time() < face_locked_until:
+                            cv2.putText(
+                                img,
+                                "FACE UNLOCK LOCKED - use QR",
+                                (x1, y2 + 50),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.6,
+                                (0, 0, 255),
+                                2,
+                            )
+                        else:
+                            liveness_session = LivenessChallenge(
+                                name=name,
+                                box=(x1, y1, x2, y2),
+                                now=time.time(),
+                                n_steps=LIVENESS_STEPS,
+                                timeout=LIVENESS_TIMEOUT,
+                                calib_frames=LIVENESS_CALIB_FRAMES,
+                                min_base_ear=LIVENESS_MIN_BASE_EAR,
+                                blink_drop=LIVENESS_BLINK_DROP,
+                                blink_min_frames=LIVENESS_BLINK_FRAMES,
+                                yaw_delta=LIVENESS_YAW_DELTA,
+                                turn_min_frames=LIVENESS_TURN_FRAMES,
+                                left_is_high=LIVENESS_LEFT_IS_HIGH,
+                            )
+                            print(
+                                f"\n[LIVENESS] 🎲 Challenge untuk {name}: "
+                                f"{' -> '.join(liveness_session.steps)}"
+                            )
+                            face_timers.pop(name, None)
+            else:
+                cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                cv2.putText(
+                    img, "UNKNOWN", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2
+                )
+                if "UNKNOWN" not in face_timers:
+                    face_timers["UNKNOWN"] = time.time()
+                else:
+                    elapsed = time.time() - face_timers["UNKNOWN"]
+                    if elapsed >= INTRUDER_HOLD and not cooldown:
+                        print("\n[WARNING] 🚨 Penyusup terdeteksi!")
+                        push_log_async({
+                            "name": "UNKNOWN",
+                            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "method": "Intruder Alert",
+                            "snapshot": get_base64_face(img, y1, x2, y2, x1),
+                        })
+                        cooldown = True
+                        cooldown_time = time.time()
+                        face_timers.pop("UNKNOWN", None)
 
-        for n in [k for k in list(face_timers) if k not in names_this_frame]:
+        for n in [k for k in list(face_timers) if k not in names_in_frame]:
             face_timers.pop(n, None)
 
-    # 6. RENDER HASIL & KELOLA TIMER WAJAH
-    names_in_frame = []
-    for name, x1, y1, x2, y2 in (cached_face_data if liveness_session is None else []):
-        names_in_frame.append(name)
-
-        if name != "UNKNOWN":
-            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            cv2.putText(
-                img, name, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2
-            )
-            if name not in face_timers:
-                face_timers[name] = time.time()
+        # 7. EKSEKUSI AKSES
+        if perintah_buka and not cooldown:
+            print(f"\n[ACTION] Akses: {nama_akses} via {metode_akses}")
+            if koordinat_wajah:
+                y1, x2, y2, x1 = koordinat_wajah
+                snapshot = get_base64_face(img, y1, x2, y2, x1)
             else:
-                elapsed = time.time() - face_timers[name]
-                cv2.putText(
-                    img,
-                    f"Auth: {elapsed:.1f}s / {HOLD_TIME}s",
-                    (x1, y2 + 25),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 255, 255),
-                    2,
-                )
-                if (
-                    elapsed >= HOLD_TIME
-                    and not cooldown
-                    and not perintah_buka
-                    and liveness_session is None
-                ):
-                    if not LIVENESS_ENABLED:
-                        perintah_buka = True
-                        metode_akses = "Face ID"
-                        nama_akses = name
-                        koordinat_wajah = (y1, x2, y2, x1)
-                    elif time.time() < face_locked_until:
-                        cv2.putText(
-                            img,
-                            "FACE UNLOCK LOCKED - use QR",
-                            (x1, y2 + 50),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.6,
-                            (0, 0, 255),
-                            2,
-                        )
-                    else:
-                        liveness_session = LivenessChallenge(
-                            name=name,
-                            box=(x1, y1, x2, y2),
-                            now=time.time(),
-                            n_steps=LIVENESS_STEPS,
-                            timeout=LIVENESS_TIMEOUT,
-                            calib_frames=LIVENESS_CALIB_FRAMES,
-                            min_base_ear=LIVENESS_MIN_BASE_EAR,
-                            blink_drop=LIVENESS_BLINK_DROP,
-                            blink_min_frames=LIVENESS_BLINK_FRAMES,
-                            yaw_delta=LIVENESS_YAW_DELTA,
-                            turn_min_frames=LIVENESS_TURN_FRAMES,
-                            left_is_high=LIVENESS_LEFT_IS_HIGH,
-                        )
-                        print(
-                            f"\n[LIVENESS] 🎲 Challenge untuk {name}: "
-                            f"{' -> '.join(liveness_session.steps)}"
-                        )
-                        face_timers.pop(name, None)
-        else:
-            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                snapshot = get_base64_frame(img)
+            open_door_async(nama_akses, metode_akses, snapshot, qr_claim)
+            cooldown = True
+            cooldown_time = time.time()
+            face_timers.pop(nama_akses, None)
+        elif perintah_buka and qr_claim:
+            threading.Thread(target=release_token, args=(qr_claim,), daemon=True).start()
+
+        # 8. COOLDOWN & HUD
+        if cooldown and (time.time() - cooldown_time > COOLDOWN_DURATION):
+            cooldown = False
+            print("[SYSTEM] ✅ Siap memindai lagi.")
+
+        mode_label = "Face ID + QR Pass" if QR_ENABLED else "Face ID"
+        cv2.putText(
+            img, f"MODE: {mode_label}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1
+        )
+        if cooldown:
+            sisa = max(0, COOLDOWN_DURATION - (time.time() - cooldown_time))
             cv2.putText(
-                img, "UNKNOWN", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2
+                img, f"COOLDOWN: {sisa:.1f}s", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 1
             )
-            if "UNKNOWN" not in face_timers:
-                face_timers["UNKNOWN"] = time.time()
-            else:
-                elapsed = time.time() - face_timers["UNKNOWN"]
-                if elapsed >= INTRUDER_HOLD and not cooldown:
-                    print("\n[WARNING] 🚨 Penyusup terdeteksi!")
-                    push_log_async({
-                        "name": "UNKNOWN",
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "method": "Intruder Alert",
-                        "snapshot": get_base64_face(img, y1, x2, y2, x1),
-                    })
-                    cooldown = True
-                    cooldown_time = time.time()
-                    face_timers.pop("UNKNOWN", None)
+        if time.time() < face_locked_until:
+            cv2.putText(
+                img,
+                f"FACE UNLOCK LOCKED: {face_locked_until - time.time():.0f}s",
+                (10, 75),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 0, 255),
+                1,
+            )
 
-    for n in [k for k in list(face_timers) if k not in names_in_frame]:
-        face_timers.pop(n, None)
-
-    # 7. EKSEKUSI AKSES
-    if perintah_buka and not cooldown:
-        print(f"\n[ACTION] Akses: {nama_akses} via {metode_akses}")
-        if koordinat_wajah:
-            y1, x2, y2, x1 = koordinat_wajah
-            snapshot = get_base64_face(img, y1, x2, y2, x1)
-        else:
-            snapshot = get_base64_frame(img)
-        open_door_async(nama_akses, metode_akses, snapshot, qr_claim)
-        cooldown = True
-        cooldown_time = time.time()
-        face_timers.pop(nama_akses, None)
-    elif perintah_buka and qr_claim:
-        threading.Thread(target=release_token, args=(qr_claim,), daemon=True).start()
-
-    # 8. COOLDOWN & HUD
-    if cooldown and (time.time() - cooldown_time > COOLDOWN_DURATION):
-        cooldown = False
-        print("[SYSTEM] ✅ Siap memindai lagi.")
-
-    mode_label = "Face ID + QR Pass" if QR_ENABLED else "Face ID"
-    cv2.putText(
-        img, f"MODE: {mode_label}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1
-    )
-    if cooldown:
-        sisa = max(0, COOLDOWN_DURATION - (time.time() - cooldown_time))
-        cv2.putText(
-            img, f"COOLDOWN: {sisa:.1f}s", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 1
-        )
-    if time.time() < face_locked_until:
-        cv2.putText(
-            img,
-            f"FACE UNLOCK LOCKED: {face_locked_until - time.time():.0f}s",
-            (10, 75),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 0, 255),
-            1,
-        )
-
-    cv2.imshow("Smart Door Lock", img)
-    if cv2.waitKey(1) & 0xFF == ord("q"):
-        break
-
-
-# ==========================================
-# CLEANUP
-# ==========================================
-cap.release()
-cv2.destroyAllWindows()
-
-if relay_pintu is not None:
-    relay_pintu.off()
-    relay_pintu.close()
-    print("[INFO] Relay GPIO dimatikan dan dirilis.")
-
-db_listener.close()
-db_listener_commands.close()
-print("[SYSTEM] Program dihentikan. Sampai jumpa!")
+        if SHOW_WINDOW:
+            cv2.imshow("Smart Door Lock", img)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+finally:
+    cleanup()
