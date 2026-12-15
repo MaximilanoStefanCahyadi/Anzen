@@ -69,6 +69,7 @@ TOLERANCE = 0.45             # toleransi jarak embedding wajah
 FRAME_SKIP = 3               # proses face recognition setiap N frame (1 = setiap frame)
 INTRUDER_HOLD = 3.0          # detik hingga UNKNOWN dianggap penyusup
 COOLDOWN_DURATION = 5        # detik cooldown setelah pintu terbuka
+REARM_AWAY_TIME = 3.0        # detik wajah harus hilang dari kamera sebelum orang yang sama bisa buka lagi
 HEALTH_PING_INTERVAL = 3     # detik interval kirim system health ke Firebase
 QR_RESCAN_COOLDOWN = 5       # detik sebelum QR yang sama boleh di-scan ulang
 AUTO_EXPIRE_INTERVAL = 60    # detik interval auto-expire token
@@ -97,6 +98,7 @@ LIVENESS_MOUTH_DELTA = 0.12  # gerak mulut: celah bibir dalam / lebar mulut
 LIVENESS_ROLL_DELTA = 12.0   # memiringkan kepala ke bahu: derajat perubahan garis kedua mata
 LIVENESS_ALLOW_TILT = False  # True = miring kepala ikut dihitung. RISIKO: memutar FOTO juga lolos
 LIVENESS_MOTION_FRAMES = 2   # frame berturut-turut sebuah gerakan harus bertahan
+LIVENESS_VERIFY_TIME = 3.0   # detik setelah gerakan untuk cek identitas ulang saat wajah kembali diam
 LIVENESS_DELTAS = {"turn": LIVENESS_YAW_DELTA, "nod": LIVENESS_PITCH_DELTA, "mouth": LIVENESS_MOUTH_DELTA}
 if LIVENESS_ALLOW_TILT:
     LIVENESS_DELTAS["tilt"] = LIVENESS_ROLL_DELTA
@@ -236,6 +238,7 @@ class MotionCheck:
         self.status = LV_RUNNING
         self.fail_reason = ""
         self.passed_by = ""
+        self.passed_at = 0.0
         self.lost_since = None
         self.last_metrics = None
         self.base = None
@@ -298,7 +301,16 @@ class MotionCheck:
         else:
             return self.status
         self.status = LV_PASSED
+        self.passed_at = now
         return self.status
+
+    def at_rest(self, metrics) -> bool:
+        """Mata terbuka dan semua metrik di bawah ambang gerakan (pose netral)."""
+        if metrics is None or self.base is None:
+            return False
+        if metrics["ear"] < self.base["ear"] * self.blink_drop:
+            return False
+        return all(abs(metrics[k] - self.base[k]) < d for k, d in self.deltas.items())
 
     def _blink(self, ear: float) -> bool:
         if ear < self.base["ear"] * self.blink_drop:
@@ -835,7 +847,11 @@ def verify_identity(img, box, expected_name: str) -> bool:
 def draw_liveness_overlay(img, ch: MotionCheck, now: float) -> None:
     x1, y1, x2, y2 = ch.box
     cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 255), 2)
-    state = "calibrating" if ch.calibrating else "checking motion"
+    state = (
+        "calibrating" if ch.calibrating
+        else "verifying identity" if ch.status == LV_PASSED
+        else "checking motion"
+    )
     cv2.putText(
         img,
         f"LIVENESS: {state}",
@@ -892,14 +908,20 @@ def process_liveness(img, ch: MotionCheck) -> str:
         return "failed" if status == LV_FAILED else "running"
 
     ch.note_seen(best)
-    status = ch.update(measure_face(img, best), now)
+    metrics = measure_face(img, best)
+    status = ch.update(metrics, now)
     draw_liveness_overlay(img, ch, now)
 
     if status == LV_PASSED:
-        if verify_identity(img, ch.box, ch.name):
+        # Gerakan sudah terlihat. Cek identitas saat wajah kembali diam, bukan di frame
+        # gerakan (wajah menoleh / mulut terbuka sering tidak cocok). Coba tiap frame
+        # sampai cocok, gagal jika tidak cocok dalam LIVENESS_VERIFY_TIME.
+        if ch.at_rest(metrics) and verify_identity(img, ch.box, ch.name):
             return "passed"
-        ch.fail_reason = "identity_changed"
-        return "failed"
+        if now - ch.passed_at > LIVENESS_VERIFY_TIME:
+            ch.fail_reason = "identity_changed"
+            return "failed"
+        return "running"
     return "failed" if status == LV_FAILED else "running"
 
 
@@ -1012,6 +1034,7 @@ try:
     liveness_fail_times = []
     face_locked_until = 0.0
     cached_face_data = []
+    granted_seen = {}  # nama -> terakhir terlihat setelah diberi akses (belum pergi)
 
     while True:
         # 1. BACA FRAME
@@ -1175,6 +1198,12 @@ try:
                 face_timers.pop(n, None)
 
         # 6. RENDER HASIL & KELOLA TIMER WAJAH
+        # Orang yang baru diberi akses harus pergi dulu (tidak terlihat REARM_AWAY_TIME detik)
+        # sebelum bisa membuka lagi; tanpa ini pintu terbuka berulang selama ia berdiri di depan kamera.
+        tnow = time.time()
+        for n in [k for k, t in granted_seen.items() if tnow - t > REARM_AWAY_TIME]:
+            del granted_seen[n]
+
         names_in_frame = []
         for name, x1, y1, x2, y2 in (cached_face_data if liveness_session is None else []):
             names_in_frame.append(name)
@@ -1184,6 +1213,9 @@ try:
                 cv2.putText(
                     img, name, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2
                 )
+                if name in granted_seen:
+                    granted_seen[name] = tnow
+                    continue
                 if name not in face_timers:
                     face_timers[name] = time.time()
                 else:
@@ -1269,6 +1301,8 @@ try:
             cooldown = True
             cooldown_time = time.time()
             face_timers.pop(nama_akses, None)
+            if metode_akses.startswith("Face ID"):
+                granted_seen[nama_akses] = cooldown_time
         elif perintah_buka and qr_claim:
             threading.Thread(target=release_token, args=(qr_claim,), daemon=True).start()
 
