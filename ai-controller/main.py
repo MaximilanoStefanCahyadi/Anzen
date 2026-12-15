@@ -83,15 +83,23 @@ REG_DIR = "registered_faces"
 # --- Liveness (anti-spoof) untuk Face ID: deteksi gerakan alami, tanpa instruksi di layar ---
 LIVENESS_SETTING_PATH = "settings/liveness_enabled"  # toggle dari webapp (true/false)
 LIVENESS_ENABLED = True      # dipakai hanya jika LIVENESS_SETTING_PATH belum ada di Firebase
-LIVENESS_TIMEOUT = 10.0      # detik menunggu gerakan alami (kedipan atau gerak kepala)
+LIVENESS_TIMEOUT = 10.0      # detik menunggu gerakan alami (kedipan / kepala / mulut)
 LIVENESS_LOST_TIMEOUT = 1.0  # detik wajah boleh hilang sebelum pengecekan dibatalkan
 LIVENESS_MIN_IOU = 0.25      # kemiripan posisi kotak wajah antar-frame = wajah yang sama
-LIVENESS_CALIB_FRAMES = 6    # jumlah frame awal untuk kalibrasi baseline EAR & yaw
+LIVENESS_CALIB_FRAMES = 6    # jumlah frame awal untuk kalibrasi posisi diam (baseline)
 LIVENESS_MIN_BASE_EAR = 0.15 # ambang minimum EAR netral saat kalibrasi
 LIVENESS_BLINK_DROP = 0.70   # mata tertutup jika EAR < baseline * nilai ini
 LIVENESS_BLINK_FRAMES = 2    # frame berturut-turut mata tertutup agar dihitung kedipan
-LIVENESS_YAW_DELTA = 0.13    # pergeseran relatif hidung (arah mana saja) untuk dihitung gerak kepala
-LIVENESS_TURN_FRAMES = 2     # frame berturut-turut pergeseran kepala harus bertahan
+# Gerakan yang dihitung (perubahan dari posisi diam, arah mana saja). Angka = kalibrasi, setel di Pi.
+LIVENESS_YAW_DELTA = 0.13    # menoleh kiri/kanan: geser horizontal hidung / lebar rahang
+LIVENESS_PITCH_DELTA = 0.08  # mengangguk atas/bawah: geser vertikal hidung / jarak mata-dagu
+LIVENESS_MOUTH_DELTA = 0.12  # gerak mulut: celah bibir dalam / lebar mulut
+LIVENESS_ROLL_DELTA = 12.0   # memiringkan kepala ke bahu: derajat perubahan garis kedua mata
+LIVENESS_ALLOW_TILT = False  # True = miring kepala ikut dihitung. RISIKO: memutar FOTO juga lolos
+LIVENESS_MOTION_FRAMES = 2   # frame berturut-turut sebuah gerakan harus bertahan
+LIVENESS_DELTAS = {"turn": LIVENESS_YAW_DELTA, "nod": LIVENESS_PITCH_DELTA, "mouth": LIVENESS_MOUTH_DELTA}
+if LIVENESS_ALLOW_TILT:
+    LIVENESS_DELTAS["tilt"] = LIVENESS_ROLL_DELTA
 LIVENESS_DEBUG = True        # tampilkan EAR/yaw di layar untuk tuning
 LIVENESS_MAX_FAILS = 3       # gagal sebanyak ini dalam LOCK_WINDOW -> Face ID dikunci sementara
 LIVENESS_LOCK_WINDOW = 120   # detik
@@ -148,22 +156,56 @@ def yaw_ratio(chin, nose_tip):
     return (nose_x - left) / width
 
 
+def _center(points):
+    return (
+        sum(p[0] for p in points) / len(points),
+        sum(p[1] for p in points) / len(points),
+    )
+
+
+def pitch_ratio(left_eye, right_eye, nose_tip, chin):
+    """Posisi vertikal relatif ujung hidung antara garis mata (0) dan ujung dagu (1)."""
+    eye_y = (_center(left_eye)[1] + _center(right_eye)[1]) / 2.0
+    span = chin[8][1] - eye_y  # chin[8] = titik dagu paling bawah
+    if span < 1e-6:
+        return None
+    return (_center(nose_tip)[1] - eye_y) / span
+
+
+def roll_degrees(left_eye, right_eye):
+    """Sudut garis yang menghubungkan kedua mata (derajat; 0 = tegak)."""
+    (lx, ly), (rx, ry) = _center(left_eye), _center(right_eye)
+    return math.degrees(math.atan2(ry - ly, rx - lx))
+
+
+def mouth_ratio(top_lip, bottom_lip):
+    """Celah bibir dalam (titik 62-66) dibagi lebar mulut (titik 48-54)."""
+    width = _dist(top_lip[0], top_lip[6])
+    if width < 1e-6:
+        return None
+    return _dist(top_lip[9], bottom_lip[9]) / width
+
+
 def measure_from_landmarks(lm):
-    """Ekstrak {'ear': float, 'yaw': float} dari dict landmark wajah, atau None."""
+    """Ekstrak {'ear', 'turn', 'nod', 'tilt', 'mouth'} dari dict landmark wajah, atau None."""
     try:
-        ear = (eye_aspect_ratio(lm["left_eye"]) + eye_aspect_ratio(lm["right_eye"])) / 2.0
-        yaw = yaw_ratio(lm["chin"], lm["nose_tip"])
+        m = {
+            "ear": (eye_aspect_ratio(lm["left_eye"]) + eye_aspect_ratio(lm["right_eye"])) / 2.0,
+            "turn": yaw_ratio(lm["chin"], lm["nose_tip"]),
+            "nod": pitch_ratio(lm["left_eye"], lm["right_eye"], lm["nose_tip"], lm["chin"]),
+            "tilt": roll_degrees(lm["left_eye"], lm["right_eye"]),
+            "mouth": mouth_ratio(lm["top_lip"], lm["bottom_lip"]),
+        }
     except (KeyError, IndexError, TypeError, ZeroDivisionError):
         return None
-    if yaw is None:
-        return None
-    return {"ear": ear, "yaw": yaw}
+    return None if None in m.values() else m
 
 
 class MotionCheck:
     """
     Liveness pasif per sesi Face ID: tanpa instruksi, lolos jika wajah menunjukkan
-    gerakan alami (kedipan, atau gerak kepala ke arah mana saja) sebelum timeout.
+    gerakan alami sebelum timeout: kedipan, atau perubahan salah satu metrik di
+    `deltas` (mis. turn / nod / mouth / tilt) dari posisi diam.
     """
 
     def __init__(
@@ -171,41 +213,39 @@ class MotionCheck:
         name: str,
         box,
         now: float,
+        deltas: dict,
         timeout: float = 10.0,
         calib_frames: int = 6,
         min_base_ear: float = 0.15,
         blink_drop: float = 0.70,
         blink_min_frames: int = 2,
-        yaw_delta: float = 0.13,
-        turn_min_frames: int = 2,
+        motion_min_frames: int = 2,
     ):
         self.name = name
         self.box = tuple(box)
         self.started = now
         self.timeout = timeout
+        self.deltas = dict(deltas)
 
         self.calib_frames = calib_frames
         self.min_base_ear = min_base_ear
         self.blink_drop = blink_drop
         self.blink_min_frames = blink_min_frames
-        self.yaw_delta = yaw_delta
-        self.turn_min_frames = turn_min_frames
+        self.motion_min_frames = motion_min_frames
 
         self.status = LV_RUNNING
         self.fail_reason = ""
         self.passed_by = ""
         self.lost_since = None
         self.last_metrics = None
-        self.base_ear = None
-        self.base_yaw = None
-        self._calib_ear = []
-        self._calib_yaw = []
+        self.base = None
+        self._calib = []
         self._closed = 0
-        self._hits = 0
+        self._hits = {k: 0 for k in self.deltas}
 
     @property
     def calibrating(self) -> bool:
-        return self.base_ear is None
+        return self.base is None
 
     def time_left(self, now: float) -> float:
         return max(0.0, self.timeout - (now - self.started))
@@ -224,6 +264,10 @@ class MotionCheck:
         self.fail_reason = reason
         return self.status
 
+    def _reset_counters(self) -> None:
+        self._closed = 0
+        self._hits = {k: 0 for k in self.deltas}
+
     def update(self, metrics, now: float) -> str:
         if self.status != LV_RUNNING:
             return self.status
@@ -232,42 +276,49 @@ class MotionCheck:
 
         self.last_metrics = metrics
         if metrics is None:
-            self._closed = 0
-            self._hits = 0
+            self._reset_counters()
             return self.status
 
-        if self.base_ear is None:
-            self._calib_ear.append(metrics["ear"])
-            self._calib_yaw.append(metrics["yaw"])
-            if len(self._calib_ear) >= self.calib_frames:
-                med_ear = statistics.median(self._calib_ear)
-                if med_ear < self.min_base_ear:
-                    self._calib_ear.clear()
-                    self._calib_yaw.clear()
+        if self.base is None:
+            self._calib.append(metrics)
+            if len(self._calib) >= self.calib_frames:
+                if statistics.median(m["ear"] for m in self._calib) < self.min_base_ear:
+                    self._calib.clear()
                 else:
-                    self.base_ear = med_ear
-                    self.base_yaw = statistics.median(self._calib_yaw)
+                    self.base = {
+                        k: statistics.median(m[k] for m in self._calib) for k in metrics
+                    }
             return self.status
 
-        blinked = self._blink(metrics["ear"])
-        moved = self._moved(metrics["yaw"])
-        if blinked or moved:
-            self.passed_by = "blink" if blinked else "head_motion"
-            self.status = LV_PASSED
+        moved = self._moved(metrics)
+        if self._blink(metrics["ear"]):
+            self.passed_by = "blink"
+        elif moved:
+            self.passed_by = moved
+        else:
+            return self.status
+        self.status = LV_PASSED
         return self.status
 
     def _blink(self, ear: float) -> bool:
-        if ear < self.base_ear * self.blink_drop:
+        if ear < self.base["ear"] * self.blink_drop:
             self._closed += 1
             return False
         blinked = self._closed >= self.blink_min_frames
         self._closed = 0
         return blinked
 
-    def _moved(self, yaw: float) -> bool:
-        shifted = abs(yaw - self.base_yaw) >= self.yaw_delta
-        self._hits = self._hits + 1 if shifted else 0
-        return self._hits >= self.turn_min_frames
+    def _moved(self, metrics) -> str:
+        """Nama gerakan pertama yang bertahan motion_min_frames frame, atau ''."""
+        moved = ""
+        for k, delta in self.deltas.items():
+            if abs(metrics[k] - self.base[k]) >= delta:
+                self._hits[k] += 1
+                if not moved and self._hits[k] >= self.motion_min_frames:
+                    moved = k
+            else:
+                self._hits[k] = 0
+        return moved
 
 
 # ==========================================
@@ -785,11 +836,14 @@ def draw_liveness_overlay(img, ch: MotionCheck, now: float) -> None:
         2,
     )
     if LIVENESS_DEBUG and ch.last_metrics:
-        be = f"{ch.base_ear:.2f}" if ch.base_ear is not None else "-"
-        by = f"{ch.base_yaw:.2f}" if ch.base_yaw is not None else "-"
+        # nilai sekarang / posisi diam, per metrik (untuk menyetel LIVENESS_*_DELTA)
+        text = " ".join(
+            f"{k}={v:.2f}/{ch.base[k]:.2f}" if ch.base else f"{k}={v:.2f}"
+            for k, v in ch.last_metrics.items()
+        )
         cv2.putText(
             img,
-            f"ear={ch.last_metrics['ear']:.2f}/{be} yaw={ch.last_metrics['yaw']:.2f}/{by}",
+            text,
             (10, 160),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
@@ -1155,8 +1209,8 @@ try:
                                 min_base_ear=LIVENESS_MIN_BASE_EAR,
                                 blink_drop=LIVENESS_BLINK_DROP,
                                 blink_min_frames=LIVENESS_BLINK_FRAMES,
-                                yaw_delta=LIVENESS_YAW_DELTA,
-                                turn_min_frames=LIVENESS_TURN_FRAMES,
+                                motion_min_frames=LIVENESS_MOTION_FRAMES,
+                                deltas=LIVENESS_DELTAS,
                             )
                             print(f"\n[LIVENESS] 👀 Cek gerakan alami untuk {name}...")
                             face_timers.pop(name, None)
