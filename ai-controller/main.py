@@ -76,6 +76,7 @@ HEALTH_PING_INTERVAL = 3     # detik interval kirim system health ke Firebase
 QR_RESCAN_COOLDOWN = 5       # detik sebelum QR yang sama boleh di-scan ulang
 QR_SCAN_EVERY = 2            # scan QR setiap N frame (1 = setiap frame; lebih besar = CPU lebih ringan)
 CAMERA_RETRY_TIME = 10       # detik mencoba membuka kamera lagi sebelum keluar (systemd lalu restart)
+PERF_LOG_EVERY = 10          # detik: cetak fps & waktu per tahap ke log untuk mencari lag (0 = mati)
 CAMERA_WIDTH, CAMERA_HEIGHT = 640, 480  # resolusi kamera tetap; lebih besar = semua proses lebih berat
 DETECT_WIDTH = 160           # lebar frame yang diperkecil untuk deteksi wajah, apa pun resolusi kamera.
                              # Wajah min ~80 px di sini (~2/3 tinggi frame). Naikkan (mis. 240) agar
@@ -817,6 +818,41 @@ def _iou(a, b) -> float:
     return inter / union if union > 0 else 0.0
 
 
+class Perf:
+    """Ukur waktu per tahap loop utama; cetak ringkasan [PERF] tiap PERF_LOG_EVERY detik."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.stages, self.modes, self.max_frame = {}, {}, 0.0
+        self.since = time.monotonic()
+
+    def start(self):
+        self.t = self.frame_t = time.perf_counter()
+
+    def lap(self, stage):
+        now = time.perf_counter()
+        self.stages[stage] = self.stages.get(stage, 0.0) + now - self.t
+        self.t = now
+
+    def end(self, mode):
+        dt = time.perf_counter() - self.frame_t
+        n, tot = self.modes.get(mode, (0, 0.0))
+        self.modes[mode] = (n + 1, tot + dt)
+        self.max_frame = max(self.max_frame, dt)
+        elapsed = time.monotonic() - self.since
+        if PERF_LOG_EVERY and elapsed >= PERF_LOG_EVERY:
+            frames = sum(n for n, _ in self.modes.values())
+            parts = " ".join(f"{k} {v / frames * 1000:.0f}" for k, v in self.stages.items())
+            modes = " ".join(f"{m} {n}x{t / n * 1000:.0f}ms" for m, (n, t) in self.modes.items())
+            print(
+                f"[PERF] {frames / elapsed:.1f} fps | ms/frame: {parts} | {modes} "
+                f"| max {self.max_frame * 1000:.0f}ms"
+            )
+            self.reset()
+
+
 def detect_input(img):
     """Frame diperkecil ke DETECT_WIDTH (RGB) + faktor untuk mengembalikan koordinat ke frame asli."""
     f = img.shape[1] / DETECT_WIDTH
@@ -1071,8 +1107,10 @@ try:
     face_locked_until = 0.0
     cached_face_data = []
     granted_seen = {}  # nama -> terakhir terlihat setelah diberi akses (belum pergi)
+    perf = Perf()
 
     while True:
+        perf.start()
         # 1. BACA FRAME
         success, img = cap.read()
         if not success:
@@ -1087,6 +1125,7 @@ try:
                 sys.exit(1)
             continue
         frame_counter += 1
+        perf.lap("read")
 
         # 2. INISIALISASI BENDERA AKSES
         perintah_buka = False
@@ -1154,6 +1193,9 @@ try:
                 2,
             )
 
+        perf.lap("qr")
+        perf_mode = "liveness" if liveness_session is not None else "idle"
+
         # 5a. LIVENESS (CEK GERAKAN) — diproses setiap frame saat aktif
         if liveness_session is not None and (cooldown or perintah_buka):
             print("[LIVENESS] ⏹️  Cek gerakan dibatalkan (pintu sedang dipakai metode lain).")
@@ -1214,6 +1256,8 @@ try:
                 liveness_session = None
                 face_timers.clear()
 
+        perf.lap("liveness")
+
         # 5b. KONDISI C: FACE RECOGNITION
         if liveness_session is None and not perintah_buka and (frame_counter % FRAME_SKIP == 0):
             rgb, f = detect_input(img)
@@ -1243,6 +1287,8 @@ try:
 
             for n in [k for k in list(face_timers) if k not in names_this_frame]:
                 face_timers.pop(n, None)
+
+        perf.lap("recog")
 
         # 6. RENDER HASIL & KELOLA TIMER WAJAH
         # Orang yang baru diberi akses harus pergi dulu (tidak terlihat REARM_AWAY_TIME detik)
@@ -1378,9 +1424,12 @@ try:
                 1,
             )
 
+        perf.lap("hud")
         if SHOW_WINDOW:
             cv2.imshow("Smart Door Lock", img)
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
+        perf.lap("show")
+        perf.end(perf_mode)
 finally:
     cleanup()
