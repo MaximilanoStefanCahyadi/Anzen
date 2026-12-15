@@ -1,14 +1,17 @@
 import React, { useState, useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Lock, Unlock, Check, AlertTriangle } from "lucide-react";
-import { ref, onValue } from "firebase/database";
+import { Lock, Unlock, Check, AlertTriangle, ScanFace } from "lucide-react";
+import { ref, onValue, set } from "firebase/database";
 import { rtdb } from "@/lib/firebase";
 import { useAuth } from "@/contexts/AuthContext";
 import { useDoorControl } from "@/hooks/useDoorControl";
 
 export default function DoorControlPage() {
   const [currentDoorState, setCurrentDoorState] = useState("Closed");
+  // null = belum ada di Firebase -> Pi memakai default (aktif)
+  const [livenessEnabled, setLivenessEnabled] = useState<boolean | null>(null);
+  const [livenessSaving, setLivenessSaving] = useState(false);
   const { user } = useAuth();
   const mountedRef = useRef(true);
 
@@ -29,11 +32,34 @@ export default function DoorControlPage() {
       }
     });
 
+    const livenessRef = ref(rtdb, "settings/liveness_enabled");
+    const unsubscribeLiveness = onValue(livenessRef, (snapshot) => {
+      if (mountedRef.current) {
+        const val = snapshot.val();
+        setLivenessEnabled(typeof val === "boolean" ? val : null);
+      }
+    });
+
     return () => {
       mountedRef.current = false;
       unsubscribe();
+      unsubscribeLiveness();
     };
   }, []);
+
+  const livenessOn = livenessEnabled ?? true;
+
+  const toggleLiveness = async () => {
+    if (!rtdb) return;
+    setLivenessSaving(true);
+    try {
+      await set(ref(rtdb, "settings/liveness_enabled"), !livenessOn);
+    } catch (e) {
+      console.error("Liveness toggle error:", e);
+    } finally {
+      setLivenessSaving(false);
+    }
+  };
 
   return (
     <div className="flex flex-col items-center justify-center space-y-6 py-4 sm:py-6 max-w-lg mx-auto">
@@ -114,6 +140,34 @@ export default function DoorControlPage() {
               </div>
             )}
           </div>
+        </CardContent>
+      </Card>
+
+      <Card className="w-full bg-brand-cream-light rounded-[2rem] border border-neutral-dark/4 shadow-[0_16px_50px_rgba(44,42,41,0.03)]">
+        <CardContent className="flex items-center justify-between gap-4 p-6">
+          <div className="flex items-center gap-3">
+            <ScanFace className="h-6 w-6 text-brand-sage" />
+            <div>
+              <p className="text-sm font-bold text-neutral-dark">Face ID Liveness</p>
+              <p className="text-xs text-neutral-dark/50">
+                Requires natural movement (blink or head motion) before Face ID opens the door.
+              </p>
+            </div>
+          </div>
+          <Button
+            role="switch"
+            aria-checked={livenessOn}
+            aria-label="Face ID liveness"
+            onClick={toggleLiveness}
+            disabled={livenessSaving}
+            className={`shrink-0 rounded-full px-5 text-xs font-extrabold tracking-widest ${
+              livenessOn
+                ? "bg-brand-sage text-white hover:bg-brand-sage/95"
+                : "bg-neutral-dark/10 text-neutral-dark/60 hover:bg-neutral-dark/15"
+            }`}
+          >
+            {livenessOn ? "ON" : "OFF"}
+          </Button>
         </CardContent>
       </Card>
     </div>

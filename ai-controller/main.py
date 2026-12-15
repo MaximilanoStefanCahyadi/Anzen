@@ -3,7 +3,7 @@ Smart Door Lock - Main Program (Integrated Liveness)
 
 Fitur utama:
   - Face recognition lokal (OpenCV + face_recognition/dlib) dengan in-memory cache
-  - Challenge-response liveness (BLINK / TURN_LEFT / TURN_RIGHT) berbasis baseline adaptif
+  - Liveness pasif: deteksi gerakan alami (kedipan / gerak kepala), on/off dari webapp
   - Atomic QR One-Time Pass (claim -> open door -> finalize / rollback) & auto-expire
   - Remote OPEN command dengan proteksi timestamp basi & antrean saat cooldown
   - Relay solenoid non-blocking di thread terpisah + health ping + log asinkron ke Firebase
@@ -14,7 +14,6 @@ import math
 import os
 import queue
 import re
-import secrets
 import signal
 import statistics
 import sys
@@ -81,19 +80,18 @@ MAX_NAME_LEN = 40            # panjang maksimum nama registrasi
 MAX_IMAGE_B64 = 3_000_000    # ~2.2 MB gambar; lebih besar ditolak
 REG_DIR = "registered_faces"
 
-# --- Liveness (anti-spoof) untuk Face ID ---
-LIVENESS_ENABLED = True      # False = langsung buka setelah HOLD_TIME tanpa challenge
-LIVENESS_STEPS = 2           # jumlah tantangan acak (BLINK / TURN_LEFT / TURN_RIGHT)
-LIVENESS_TIMEOUT = 10.0      # detik total untuk menyelesaikan semua langkah
-LIVENESS_LOST_TIMEOUT = 1.0  # detik wajah boleh hilang sebelum challenge dibatalkan
+# --- Liveness (anti-spoof) untuk Face ID: deteksi gerakan alami, tanpa instruksi di layar ---
+LIVENESS_SETTING_PATH = "settings/liveness_enabled"  # toggle dari webapp (true/false)
+LIVENESS_ENABLED = True      # dipakai hanya jika LIVENESS_SETTING_PATH belum ada di Firebase
+LIVENESS_TIMEOUT = 10.0      # detik menunggu gerakan alami (kedipan atau gerak kepala)
+LIVENESS_LOST_TIMEOUT = 1.0  # detik wajah boleh hilang sebelum pengecekan dibatalkan
 LIVENESS_MIN_IOU = 0.25      # kemiripan posisi kotak wajah antar-frame = wajah yang sama
 LIVENESS_CALIB_FRAMES = 6    # jumlah frame awal untuk kalibrasi baseline EAR & yaw
 LIVENESS_MIN_BASE_EAR = 0.15 # ambang minimum EAR netral saat kalibrasi
 LIVENESS_BLINK_DROP = 0.70   # mata tertutup jika EAR < baseline * nilai ini
 LIVENESS_BLINK_FRAMES = 2    # frame berturut-turut mata tertutup agar dihitung kedipan
-LIVENESS_YAW_DELTA = 0.13    # pergeseran relatif hidung untuk dihitung menoleh
-LIVENESS_TURN_FRAMES = 2     # frame berturut-turut posisi menoleh harus bertahan
-LIVENESS_LEFT_IS_HIGH = True # ubah ke False jika arah kiri/kanan terasa terbalik
+LIVENESS_YAW_DELTA = 0.13    # pergeseran relatif hidung (arah mana saja) untuk dihitung gerak kepala
+LIVENESS_TURN_FRAMES = 2     # frame berturut-turut pergeseran kepala harus bertahan
 LIVENESS_DEBUG = True        # tampilkan EAR/yaw di layar untuk tuning
 LIVENESS_MAX_FAILS = 3       # gagal sebanyak ini dalam LOCK_WINDOW -> Face ID dikunci sementara
 LIVENESS_LOCK_WINDOW = 120   # detik
@@ -118,14 +116,7 @@ def parse_iso(s):
 # ==========================================
 # MODUL LIVENESS (GEOMETRI & STATE MACHINE)
 # ==========================================
-BLINK, TURN_LEFT, TURN_RIGHT = "BLINK", "TURN_LEFT", "TURN_RIGHT"
 LV_RUNNING, LV_PASSED, LV_FAILED = "running", "passed", "failed"
-
-LIVENESS_PROMPTS = {
-    BLINK: "BLINK your eyes",
-    TURN_LEFT: "Turn head to YOUR LEFT",
-    TURN_RIGHT: "Turn head to YOUR RIGHT",
-}
 
 
 def _dist(a, b) -> float:
@@ -169,28 +160,17 @@ def measure_from_landmarks(lm):
     return {"ear": ear, "yaw": yaw}
 
 
-def random_steps(n: int = 2) -> list[str]:
-    """Bangun urutan tantangan acak tanpa pengulangan langkah beruntun."""
-    pool = [BLINK, TURN_LEFT, TURN_RIGHT]
-    steps = []
-    while len(steps) < n:
-        choice = secrets.choice(pool)
-        if steps and choice == steps[-1]:
-            continue
-        steps.append(choice)
-    return steps
-
-
-class LivenessChallenge:
-    """State machine tantangan liveness per sesi autentikasi wajah."""
+class MotionCheck:
+    """
+    Liveness pasif per sesi Face ID: tanpa instruksi, lolos jika wajah menunjukkan
+    gerakan alami (kedipan, atau gerak kepala ke arah mana saja) sebelum timeout.
+    """
 
     def __init__(
         self,
         name: str,
         box,
         now: float,
-        steps=None,
-        n_steps: int = 2,
         timeout: float = 10.0,
         calib_frames: int = 6,
         min_base_ear: float = 0.15,
@@ -198,13 +178,11 @@ class LivenessChallenge:
         blink_min_frames: int = 2,
         yaw_delta: float = 0.13,
         turn_min_frames: int = 2,
-        left_is_high: bool = True,
     ):
         self.name = name
         self.box = tuple(box)
         self.started = now
         self.timeout = timeout
-        self.steps = list(steps) if steps else random_steps(n_steps)
 
         self.calib_frames = calib_frames
         self.min_base_ear = min_base_ear
@@ -212,11 +190,10 @@ class LivenessChallenge:
         self.blink_min_frames = blink_min_frames
         self.yaw_delta = yaw_delta
         self.turn_min_frames = turn_min_frames
-        self.left_is_high = left_is_high
 
-        self.idx = 0
         self.status = LV_RUNNING
         self.fail_reason = ""
+        self.passed_by = ""
         self.lost_since = None
         self.last_metrics = None
         self.base_ear = None
@@ -225,10 +202,6 @@ class LivenessChallenge:
         self._calib_yaw = []
         self._closed = 0
         self._hits = 0
-
-    @property
-    def current_step(self):
-        return self.steps[self.idx] if self.idx < len(self.steps) else None
 
     @property
     def calibrating(self) -> bool:
@@ -255,7 +228,7 @@ class LivenessChallenge:
         if self.status != LV_RUNNING:
             return self.status
         if now - self.started > self.timeout:
-            return self._fail("timeout")
+            return self._fail("no_motion")
 
         self.last_metrics = metrics
         if metrics is None:
@@ -276,18 +249,11 @@ class LivenessChallenge:
                     self.base_yaw = statistics.median(self._calib_yaw)
             return self.status
 
-        step = self.current_step
-        done = (
-            self._blink(metrics["ear"])
-            if step == BLINK
-            else self._turn(step, metrics["yaw"])
-        )
-        if done:
-            self.idx += 1
-            self._closed = 0
-            self._hits = 0
-            if self.idx >= len(self.steps):
-                self.status = LV_PASSED
+        blinked = self._blink(metrics["ear"])
+        moved = self._moved(metrics["yaw"])
+        if blinked or moved:
+            self.passed_by = "blink" if blinked else "head_motion"
+            self.status = LV_PASSED
         return self.status
 
     def _blink(self, ear: float) -> bool:
@@ -298,11 +264,9 @@ class LivenessChallenge:
         self._closed = 0
         return blinked
 
-    def _turn(self, step: str, yaw: float) -> bool:
-        shift = yaw - self.base_yaw
-        want_positive = (step == TURN_LEFT) == self.left_is_high
-        directed = shift if want_positive else -shift
-        self._hits = self._hits + 1 if directed >= self.yaw_delta else 0
+    def _moved(self, yaw: float) -> bool:
+        shifted = abs(yaw - self.base_yaw) >= self.yaw_delta
+        self._hits = self._hits + 1 if shifted else 0
         return self._hits >= self.turn_min_frames
 
 
@@ -337,6 +301,7 @@ known_lock = threading.Lock()
 registration_q = queue.Queue()
 remote_open_ts = 0.0
 _commands_initial_seen = False
+liveness_enabled = LIVENESS_ENABLED  # diperbarui oleh listener LIVENESS_SETTING_PATH
 
 
 def add_known_face(name: str, enc) -> None:
@@ -379,6 +344,13 @@ def handle_new_registration(event):
                 proses_data_wajah(key, val)
     else:
         proses_data_wajah(event.path.lstrip("/"), event.data)
+
+
+def handle_liveness_setting(event):
+    """Toggle liveness dari webapp. Nilai kosong -> pakai default LIVENESS_ENABLED."""
+    global liveness_enabled
+    liveness_enabled = LIVENESS_ENABLED if event.data is None else event.data is True
+    print(f"[CLOUD] ⚙️  Liveness {'AKTIF' if liveness_enabled else 'NONAKTIF'}.")
 
 
 def _command_timestamp_too_old(val: dict) -> bool:
@@ -790,14 +762,13 @@ def verify_identity(img, box, expected_name: str) -> bool:
     return name_snap[best] == expected_name and d[best] <= TOLERANCE
 
 
-def draw_liveness_overlay(img, ch: LivenessChallenge, now: float) -> None:
+def draw_liveness_overlay(img, ch: MotionCheck, now: float) -> None:
     x1, y1, x2, y2 = ch.box
     cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 255), 2)
-    prompt = "Look at the camera..." if ch.calibrating else LIVENESS_PROMPTS.get(ch.current_step, "")
-    n = len(ch.steps)
+    state = "calibrating" if ch.calibrating else "checking motion"
     cv2.putText(
         img,
-        f"LIVENESS {min(ch.idx + 1, n)}/{n}: {prompt}",
+        f"LIVENESS: {state}",
         (10, 105),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.8,
@@ -827,7 +798,7 @@ def draw_liveness_overlay(img, ch: LivenessChallenge, now: float) -> None:
         )
 
 
-def process_liveness(img, ch: LivenessChallenge) -> str:
+def process_liveness(img, ch: MotionCheck) -> str:
     """Kembalikan 'running' | 'passed' | 'failed' | 'aborted'."""
     now = time.time()
     small = cv2.resize(img, (0, 0), fx=0.25, fy=0.25)
@@ -882,6 +853,7 @@ load_faces_from_local()
 cap = None
 db_listener = None
 db_listener_commands = None
+db_listener_settings = None
 
 
 def cleanup():
@@ -902,7 +874,7 @@ def cleanup():
         cap.release()
     if SHOW_WINDOW:
         cv2.destroyAllWindows()
-    for listener in (db_listener, db_listener_commands):
+    for listener in (db_listener, db_listener_commands, db_listener_settings):
         if listener is not None:
             try:
                 listener.close()
@@ -952,6 +924,7 @@ try:
 
     db_listener = ref_queue.listen(handle_new_registration)
     db_listener_commands = ref_commands.listen(handle_door_commands)
+    db_listener_settings = db_conn.reference(LIVENESS_SETTING_PATH).listen(handle_liveness_setting)
 
 
     # ==========================================
@@ -1035,16 +1008,18 @@ try:
                 2,
             )
 
-        # 5a. LIVENESS CHALLENGE (diproses setiap frame saat aktif)
+        # 5a. LIVENESS (CEK GERAKAN) — diproses setiap frame saat aktif
         if liveness_session is not None and (cooldown or perintah_buka):
-            print("[LIVENESS] ⏹️  Challenge dibatalkan (pintu sedang dipakai metode lain).")
+            print("[LIVENESS] ⏹️  Cek gerakan dibatalkan (pintu sedang dipakai metode lain).")
             liveness_session = None
             face_timers.clear()
 
         if liveness_session is not None:
             outcome = process_liveness(img, liveness_session)
             if outcome == "passed":
-                print(f"[LIVENESS] ✅ Lolos: {liveness_session.name}")
+                print(
+                    f"[LIVENESS] ✅ Lolos ({liveness_session.passed_by}): {liveness_session.name}"
+                )
                 perintah_buka = True
                 metode_akses = "Face ID + Liveness"
                 nama_akses = liveness_session.name
@@ -1089,7 +1064,7 @@ try:
                 liveness_session = None
                 face_timers.clear()
             elif outcome == "aborted":
-                print("[LIVENESS] ⏹️  Wajah hilang — challenge dibatalkan.")
+                print("[LIVENESS] ⏹️  Wajah hilang — cek gerakan dibatalkan.")
                 liveness_session = None
                 face_timers.clear()
 
@@ -1155,7 +1130,7 @@ try:
                         and not perintah_buka
                         and liveness_session is None
                     ):
-                        if not LIVENESS_ENABLED:
+                        if not liveness_enabled:
                             perintah_buka = True
                             metode_akses = "Face ID"
                             nama_akses = name
@@ -1171,11 +1146,10 @@ try:
                                 2,
                             )
                         else:
-                            liveness_session = LivenessChallenge(
+                            liveness_session = MotionCheck(
                                 name=name,
                                 box=(x1, y1, x2, y2),
                                 now=time.time(),
-                                n_steps=LIVENESS_STEPS,
                                 timeout=LIVENESS_TIMEOUT,
                                 calib_frames=LIVENESS_CALIB_FRAMES,
                                 min_base_ear=LIVENESS_MIN_BASE_EAR,
@@ -1183,12 +1157,8 @@ try:
                                 blink_min_frames=LIVENESS_BLINK_FRAMES,
                                 yaw_delta=LIVENESS_YAW_DELTA,
                                 turn_min_frames=LIVENESS_TURN_FRAMES,
-                                left_is_high=LIVENESS_LEFT_IS_HIGH,
                             )
-                            print(
-                                f"\n[LIVENESS] 🎲 Challenge untuk {name}: "
-                                f"{' -> '.join(liveness_session.steps)}"
-                            )
+                            print(f"\n[LIVENESS] 👀 Cek gerakan alami untuk {name}...")
                             face_timers.pop(name, None)
             else:
                 cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
