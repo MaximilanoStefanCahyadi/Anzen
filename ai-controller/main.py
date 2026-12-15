@@ -64,7 +64,7 @@ except ImportError:
 # ==========================================
 GPIO_RELAY_PIN = 17          # GPIO BCM pin untuk relay solenoid (fisik pin 11)
 RELAY_HOLD_TIME = 3          # detik relay ON (pintu terbuka)
-HOLD_TIME = 2.0              # detik wajah harus terdeteksi sebelum pintu terbuka
+HOLD_TIME = 1.0              # detik wajah harus terdeteksi sebelum cek liveness / pintu terbuka
 TOLERANCE = 0.45             # toleransi jarak embedding wajah
 FRAME_SKIP = 3               # proses face recognition setiap N frame (1 = setiap frame)
 INTRUDER_HOLD = 3.0          # detik hingga UNKNOWN dianggap penyusup
@@ -86,10 +86,10 @@ LIVENESS_ENABLED = True      # dipakai hanya jika LIVENESS_SETTING_PATH belum ad
 LIVENESS_TIMEOUT = 10.0      # detik menunggu gerakan alami (kedipan / kepala / mulut)
 LIVENESS_LOST_TIMEOUT = 1.0  # detik wajah boleh hilang sebelum pengecekan dibatalkan
 LIVENESS_MIN_IOU = 0.25      # kemiripan posisi kotak wajah antar-frame = wajah yang sama
-LIVENESS_CALIB_FRAMES = 6    # jumlah frame awal untuk kalibrasi posisi diam (baseline)
+LIVENESS_CALIB_FRAMES = 3    # jumlah frame awal untuk kalibrasi posisi diam (baseline)
 LIVENESS_MIN_BASE_EAR = 0.15 # ambang minimum EAR netral saat kalibrasi
 LIVENESS_BLINK_DROP = 0.70   # mata tertutup jika EAR < baseline * nilai ini
-LIVENESS_BLINK_FRAMES = 2    # frame berturut-turut mata tertutup agar dihitung kedipan
+LIVENESS_BLINK_FRAMES = 1    # frame mata tertutup agar dihitung kedipan (1 = kedipan cepat alami ikut)
 # Gerakan yang dihitung (perubahan dari posisi diam, arah mana saja). Angka = kalibrasi, setel di Pi.
 LIVENESS_YAW_DELTA = 0.13    # menoleh kiri/kanan: geser horizontal hidung / lebar rahang
 LIVENESS_PITCH_DELTA = 0.08  # mengangguk atas/bawah: geser vertikal hidung / jarak mata-dagu
