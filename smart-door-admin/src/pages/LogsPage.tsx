@@ -13,7 +13,10 @@ import {
   Sparkles,
   Camera,
   Layers,
-  Search
+  Search,
+  ShieldAlert,
+  DoorOpen,
+  KeyRound
 } from "lucide-react";
 import { format, parseISO } from "date-fns";
 
@@ -24,7 +27,19 @@ interface AccessLog {
   snapshot?: string;
   method?: string;
   status?: string;
+  reason?: string; // Pi: kenapa liveness gagal
+  event?: string;  // Entri lama dari web console ("Remote Unlock" / "Manual Lock" / "Auto-Locked")
+  user?: string;
 }
+
+const LIVENESS_REASONS: Record<string, string> = {
+  no_motion: "no natural movement (blink, head turn, nod or mouth) was seen in time",
+  identity_changed: "the face no longer matched at the end of the check",
+};
+
+// Entri dari Pi tanpa nama dikenal (penyusup). Event web console tidak punya "name".
+const isUnknownVisitor = (log: AccessLog) =>
+  !log.event && (!log.name || log.name.toLowerCase() === "unknown");
 
 export default function LogsPage() {
   const [logs, setLogs] = useState<AccessLog[]>([]);
@@ -69,11 +84,40 @@ export default function LogsPage() {
 
   // Translate stiff technical names/values into warm, cozy explanations
   const getFriendlyStatus = (log: AccessLog) => {
-    const isUnknown = !log.name || log.name.toLowerCase() === "unknown";
-    const statusLower = (log.status || "granted").toLowerCase();
-    const isGranted = statusLower === "success" || statusLower === "granted" || statusLower === "ok";
+    const name = (log.name || "").replace(/_/g, " ");
 
-    if (isUnknown) {
+    if (log.event) {
+      return {
+        message: `${log.event} by ${log.user || "Admin"}`,
+        subtext: `Door event from the ${log.method || "Web Console"}.`,
+        icon: DoorOpen,
+        accentClass: "bg-neutral-dark/5 text-neutral-dark/60",
+        badgeText: "Door Event",
+      };
+    }
+
+    if (log.method === "Liveness Failed") {
+      const why = LIVENESS_REASONS[log.reason || ""] || log.reason || "unknown reason";
+      return {
+        message: `${name} was denied access`,
+        subtext: `Face recognized, but the liveness check failed: ${why}.`,
+        icon: ShieldAlert,
+        accentClass: "bg-brand-terracotta/10 text-brand-terracotta",
+        badgeText: "Liveness Failed",
+      };
+    }
+
+    if (log.method === "Face Unlock Locked") {
+      return {
+        message: "Face ID temporarily locked",
+        subtext: `Too many failed liveness checks (${log.reason || "repeated failures"}). QR and remote unlock still work.`,
+        icon: ShieldAlert,
+        accentClass: "bg-brand-terracotta/10 text-brand-terracotta",
+        badgeText: "Face ID Locked",
+      };
+    }
+
+    if (isUnknownVisitor(log)) {
       return {
         message: "Unrecognized visitor at the door",
         subtext: "Face ID could not match this person to any registered profile.",
@@ -83,12 +127,14 @@ export default function LogsPage() {
       };
     }
 
+    const isGuest = log.method === "QR Guest Pass";
+    const isRemote = log.method === "Remote Web Override";
     return {
-      message: `${log.name.replace(/_/g, ' ')} was granted access`,
-      subtext: `Access granted via ${log.method || "Face ID"} verification.`,
-      icon: UserCheck,
+      message: `${name} was granted access`,
+      subtext: `Access granted via ${log.method || "Face ID"}.`,
+      icon: isGuest ? KeyRound : UserCheck,
       accentClass: "bg-brand-sage-light text-brand-sage",
-      badgeText: "Verified Resident",
+      badgeText: isGuest ? "Guest Pass" : isRemote ? "Remote Unlock" : "Verified Resident",
     };
   };
 
@@ -105,7 +151,7 @@ export default function LogsPage() {
 
   // Safe filtration
   const filteredLogs = logs.filter(log => {
-    const isUnknown = !log.name || log.name.toLowerCase() === "unknown";
+    const isUnknown = isUnknownVisitor(log);
     if (filter === "known") return !isUnknown;
     if (filter === "unknown") return isUnknown;
     return true;

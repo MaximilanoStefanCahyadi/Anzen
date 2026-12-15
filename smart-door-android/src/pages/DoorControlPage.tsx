@@ -16,7 +16,7 @@ export default function DoorControlPage() {
     currentDoorState.toLowerCase() === "open" ||
     currentDoorState.toLowerCase() === "unlocked";
 
-  const { loading, status, message, toggleDoor } = useDoorControl(user?.email);
+  const { loading, status, message, unlockDoor } = useDoorControl(user?.email);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -44,7 +44,7 @@ export default function DoorControlPage() {
           </span>
           <CardTitle className="text-xl font-bold text-neutral-dark mt-3">Manual Override</CardTitle>
           <CardDescription className="text-xs text-neutral-dark/50 max-w-xs mx-auto">
-            Remotely lock or unlock the front door. When unlocked, the door will auto-lock after 5 seconds.
+            Remotely unlock the front door. The door controller confirms it, and the door locks again by itself after a few seconds.
           </CardDescription>
         </CardHeader>
 
@@ -64,14 +64,14 @@ export default function DoorControlPage() {
                   ? "bg-brand-sage-light text-brand-sage hover:bg-brand-sage-light/90 hover:scale-[1.01] shadow-[0_12px_44px_rgba(108,128,105,0.12)] active:scale-95"
                   : "bg-brand-sage text-white hover:bg-brand-sage/95 hover:scale-[1.02] shadow-[0_12px_44px_rgba(108,128,105,0.25)] active:scale-95"
               }`}
-              onClick={() => toggleDoor(isUnlocked)}
-              disabled={loading}
+              onClick={unlockDoor}
+              disabled={loading || isUnlocked}
             >
               {loading ? (
                 <div className="flex flex-col items-center gap-2">
                   <div className={`h-10 w-10 rounded-full border-4 border-t-transparent animate-spin ${isUnlocked ? "border-brand-sage" : "border-white"}`} />
                   <span className={`text-[10px] tracking-widest font-bold mt-2 ${isUnlocked ? "text-brand-sage" : "text-white"}`}>
-                    SENDING...
+                    WAITING FOR DOOR...
                   </span>
                 </div>
               ) : (
@@ -92,7 +92,7 @@ export default function DoorControlPage() {
                       {isUnlocked ? "UNLOCKED" : "LOCKED"}
                     </span>
                     <span className={`text-[10px] font-bold mt-1 block transition-colors duration-300 ${isUnlocked ? "text-brand-sage/60" : "text-white/70"}`}>
-                      {isUnlocked ? "Tap to lock" : "Tap to unlock"}
+                      {isUnlocked ? "Locks again shortly" : "Tap to unlock"}
                     </span>
                   </div>
                 </div>
