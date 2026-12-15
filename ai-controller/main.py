@@ -76,6 +76,7 @@ HEALTH_PING_INTERVAL = 3     # detik interval kirim system health ke Firebase
 QR_RESCAN_COOLDOWN = 5       # detik sebelum QR yang sama boleh di-scan ulang
 QR_SCAN_EVERY = 2            # scan QR setiap N frame (1 = setiap frame; lebih besar = CPU lebih ringan)
 CAMERA_RETRY_TIME = 10       # detik mencoba membuka kamera lagi sebelum keluar (systemd lalu restart)
+CAMERA_WIDTH, CAMERA_HEIGHT = 640, 480  # resolusi kamera tetap; lebih besar = semua proses lebih berat
 AUTO_EXPIRE_INTERVAL = 60    # detik interval auto-expire token
 
 # --- Keamanan perintah remote & registrasi ---
@@ -103,6 +104,7 @@ LIVENESS_ROLL_DELTA = 12.0   # memiringkan kepala ke bahu: derajat perubahan gar
 LIVENESS_ALLOW_TILT = False  # True = miring kepala ikut dihitung. RISIKO: memutar FOTO juga lolos
 LIVENESS_MOTION_FRAMES = 2   # frame berturut-turut sebuah gerakan harus bertahan
 LIVENESS_VERIFY_TIME = 3.0   # detik setelah gerakan untuk cek identitas ulang saat wajah kembali diam
+LIVENESS_VERIFY_EVERY = 0.5  # detik minimal antar cek identitas (face encoding berat di Pi)
 LIVENESS_DELTAS = {"turn": LIVENESS_YAW_DELTA, "nod": LIVENESS_PITCH_DELTA, "mouth": LIVENESS_MOUTH_DELTA}
 if LIVENESS_ALLOW_TILT:
     LIVENESS_DELTAS["tilt"] = LIVENESS_ROLL_DELTA
@@ -243,6 +245,7 @@ class MotionCheck:
         self.fail_reason = ""
         self.passed_by = ""
         self.passed_at = 0.0
+        self.last_verify = 0.0
         self.lost_since = None
         self.last_metrics = None
         self.base = None
@@ -919,9 +922,12 @@ def process_liveness(img, ch: MotionCheck) -> str:
     if status == LV_PASSED:
         # Gerakan sudah terlihat. Cek identitas saat wajah kembali diam, bukan di frame
         # gerakan (wajah menoleh / mulut terbuka sering tidak cocok). Coba tiap frame
-        # sampai cocok, gagal jika tidak cocok dalam LIVENESS_VERIFY_TIME.
-        if ch.at_rest(metrics) and verify_identity(img, ch.box, ch.name):
-            return "passed"
+        # sampai cocok (paling sering tiap LIVENESS_VERIFY_EVERY), gagal jika tidak cocok
+        # dalam LIVENESS_VERIFY_TIME.
+        if ch.at_rest(metrics) and now - ch.last_verify >= LIVENESS_VERIFY_EVERY:
+            ch.last_verify = now
+            if verify_identity(img, ch.box, ch.name):
+                return "passed"
         if now - ch.passed_at > LIVENESS_VERIFY_TIME:
             ch.fail_reason = "identity_changed"
             return "failed"
@@ -987,6 +993,8 @@ def open_camera():
     for i in range(4):
         temp_cap = cv2.VideoCapture(i, cv2.CAP_V4L2)
         if temp_cap.isOpened():
+            temp_cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+            temp_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
             ret, _ = temp_cap.read()
             if ret:
                 temp_cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -1111,6 +1119,7 @@ try:
             not perintah_buka
             and not cooldown
             and QR_ENABLED
+            and liveness_session is None  # tidak ada yang scan QR di tengah cek gerakan
             and frame_counter % QR_SCAN_EVERY == 0
         ):
             qr_token, qr_bbox = scan_qr_from_frame(img)
