@@ -77,6 +77,9 @@ QR_RESCAN_COOLDOWN = 5       # detik sebelum QR yang sama boleh di-scan ulang
 QR_SCAN_EVERY = 2            # scan QR setiap N frame (1 = setiap frame; lebih besar = CPU lebih ringan)
 CAMERA_RETRY_TIME = 10       # detik mencoba membuka kamera lagi sebelum keluar (systemd lalu restart)
 CAMERA_WIDTH, CAMERA_HEIGHT = 640, 480  # resolusi kamera tetap; lebih besar = semua proses lebih berat
+DETECT_WIDTH = 160           # lebar frame yang diperkecil untuk deteksi wajah, apa pun resolusi kamera.
+                             # Wajah min ~80 px di sini (~2/3 tinggi frame). Naikkan (mis. 240) agar
+                             # wajah lebih jauh/kecil terdeteksi; CPU naik kira-kira kuadratnya.
 AUTO_EXPIRE_INTERVAL = 60    # detik interval auto-expire token
 
 # --- Keamanan perintah remote & registrasi ---
@@ -814,6 +817,14 @@ def _iou(a, b) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def detect_input(img):
+    """Frame diperkecil ke DETECT_WIDTH (RGB) + faktor untuk mengembalikan koordinat ke frame asli."""
+    f = img.shape[1] / DETECT_WIDTH
+    small = cv2.resize(img, (DETECT_WIDTH, max(1, round(img.shape[0] / f))))
+    rgb = np.ascontiguousarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)[:, :, :3], dtype=np.uint8)
+    return rgb, f
+
+
 def measure_face(img, box):
     h, w = img.shape[:2]
     x1, y1, x2, y2 = box
@@ -897,12 +908,11 @@ def draw_liveness_overlay(img, ch: MotionCheck, now: float) -> None:
 def process_liveness(img, ch: MotionCheck) -> str:
     """Kembalikan 'running' | 'passed' | 'failed' | 'aborted'."""
     now = time.time()
-    small = cv2.resize(img, (0, 0), fx=0.25, fy=0.25)
-    rgb = np.ascontiguousarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)[:, :, :3], dtype=np.uint8)
+    rgb, f = detect_input(img)
 
     best, best_iou = None, 0.0
     for (t, r, b, l) in face_recognition.face_locations(rgb, number_of_times_to_upsample=0):
-        box = (l * 4, t * 4, r * 4, b * 4)
+        box = (int(l * f), int(t * f), int(r * f), int(b * f))
         iou_val = _iou(box, ch.box)
         if iou_val > best_iou:
             best, best_iou = box, iou_val
@@ -1206,10 +1216,7 @@ try:
 
         # 5b. KONDISI C: FACE RECOGNITION
         if liveness_session is None and not perintah_buka and (frame_counter % FRAME_SKIP == 0):
-            small = cv2.resize(img, (0, 0), fx=0.25, fy=0.25)
-            rgb = np.ascontiguousarray(
-                cv2.cvtColor(small, cv2.COLOR_BGR2RGB)[:, :, :3], dtype=np.uint8
-            )
+            rgb, f = detect_input(img)
             face_locs = face_recognition.face_locations(rgb, number_of_times_to_upsample=0)
             face_encs = face_recognition.face_encodings(rgb, face_locs, model="small")
 
@@ -1220,7 +1227,7 @@ try:
             cached_face_data = []
             names_this_frame = []
             for enc, loc in zip(face_encs, face_locs):
-                y1, x2, y2, x1 = [v * 4 for v in loc]
+                y1, x2, y2, x1 = [int(v * f) for v in loc]
                 if not enc_snap:
                     name = "UNKNOWN"
                 else:
