@@ -69,6 +69,8 @@ RELAY_HOLD_TIME = 3          # detik relay ON (pintu terbuka)
 HOLD_TIME = 1.0              # detik wajah harus terdeteksi sebelum cek liveness / pintu terbuka
 TOLERANCE = 0.45             # toleransi jarak embedding wajah
 FRAME_SKIP = 3               # proses face recognition setiap N frame (1 = setiap frame)
+RECOG_REFRESH = 3.0          # detik: wajah dikenal yang dilacak di-encode ulang paling cepat tiap ini
+TRACK_MIN_IOU = 0.3          # kemiripan kotak wajah antar-deteksi = orang yang sama (pelacakan)
 INTRUDER_HOLD = 3.0          # detik hingga UNKNOWN dianggap penyusup
 COOLDOWN_DURATION = 5        # detik cooldown setelah pintu terbuka
 REARM_AWAY_TIME = 3.0        # detik wajah harus hilang dari kamera sebelum orang yang sama bisa buka lagi
@@ -769,7 +771,8 @@ def scan_qr_from_frame(frame) -> tuple[str | None, tuple | None]:
     if not QR_ENABLED:
         return None, None
 
-    for obj in pyzbar.decode(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    for obj in pyzbar.decode(gray, symbols=[pyzbar.ZBarSymbol.QRCODE]):
         if obj.type != "QRCODE":
             continue
         token_id = obj.data.decode("utf-8").strip()
@@ -816,6 +819,42 @@ def _iou(a, b) -> float:
     inter = iw * ih
     union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / union if union > 0 else 0.0
+
+
+def match_name(enc) -> str:
+    with known_lock:
+        enc_snap, name_snap = list(known_face_encodings), list(known_face_names)
+    if not enc_snap:
+        return "UNKNOWN"
+    d = face_recognition.face_distance(enc_snap, enc)
+    best = int(np.argmin(d))
+    return name_snap[best] if d[best] <= TOLERANCE else "UNKNOWN"
+
+
+def track_faces(tracks, rgb, f, now):
+    """
+    Deteksi wajah (murah) tiap kali, encoding (~1.7 s di Pi) hanya bila perlu: wajah baru,
+    UNKNOWN, atau nama yang terakhir dicek lebih dari RECOG_REFRESH detik lalu. Wajah dikenali
+    sebagai orang yang sama lewat kotak yang tumpang tindih (TRACK_MIN_IOU) dengan deteksi
+    sebelumnya. Kembalikan list track baru: {"box": (x1, y1, x2, y2), "name", "at"}.
+    """
+    free = list(tracks)
+    kept, need = [], []
+    for loc in face_recognition.face_locations(rgb, number_of_times_to_upsample=0):
+        t, r, b, l = loc
+        box = (int(l * f), int(t * f), int(r * f), int(b * f))
+        prev = max(free, key=lambda tr: _iou(box, tr["box"]), default=None)
+        if prev is not None and _iou(box, prev["box"]) >= TRACK_MIN_IOU:
+            free.remove(prev)
+            if prev["name"] != "UNKNOWN" and now - prev["at"] < RECOG_REFRESH:
+                kept.append({"box": box, "name": prev["name"], "at": prev["at"]})
+                continue
+        need.append((loc, box))
+    if need:
+        encs = face_recognition.face_encodings(rgb, [loc for loc, _ in need], model="small")
+        for enc, (_, box) in zip(encs, need):
+            kept.append({"box": box, "name": match_name(enc), "at": now})
+    return kept
 
 
 class Perf:
@@ -887,15 +926,7 @@ def verify_identity(img, box, expected_name: str) -> bool:
     x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
     rgb = np.ascontiguousarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), dtype=np.uint8)
     encs = face_recognition.face_encodings(rgb, [(y1, x2, y2, x1)], model="small")
-    if not encs:
-        return False
-    with known_lock:
-        enc_snap, name_snap = list(known_face_encodings), list(known_face_names)
-    if not enc_snap:
-        return False
-    d = face_recognition.face_distance(enc_snap, encs[0])
-    best = int(np.argmin(d))
-    return name_snap[best] == expected_name and d[best] <= TOLERANCE
+    return bool(encs) and match_name(encs[0]) == expected_name
 
 
 def draw_liveness_overlay(img, ch: MotionCheck, now: float) -> None:
@@ -1044,7 +1075,9 @@ def open_camera():
             ret, _ = temp_cap.read()
             if ret:
                 temp_cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                print(f"[SUCCESS] Kamera aktif di /dev/video{i}!")
+                w = int(temp_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                h = int(temp_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                print(f"[SUCCESS] Kamera aktif di /dev/video{i} ({w}x{h})!")
                 return temp_cap
         temp_cap.release()
     return None
@@ -1106,6 +1139,7 @@ try:
     liveness_fail_times = []
     face_locked_until = 0.0
     cached_face_data = []
+    face_tracks = []  # wajah yang dilacak antar-deteksi (lihat track_faces)
     granted_seen = {}  # nama -> terakhir terlihat setelah diberi akses (belum pergi)
     perf = Perf()
 
@@ -1261,29 +1295,9 @@ try:
         # 5b. KONDISI C: FACE RECOGNITION
         if liveness_session is None and not perintah_buka and (frame_counter % FRAME_SKIP == 0):
             rgb, f = detect_input(img)
-            face_locs = face_recognition.face_locations(rgb, number_of_times_to_upsample=0)
-            face_encs = face_recognition.face_encodings(rgb, face_locs, model="small")
-
-            with known_lock:
-                enc_snap = list(known_face_encodings)
-                name_snap = list(known_face_names)
-
-            cached_face_data = []
-            names_this_frame = []
-            for enc, loc in zip(face_encs, face_locs):
-                y1, x2, y2, x1 = [int(v * f) for v in loc]
-                if not enc_snap:
-                    name = "UNKNOWN"
-                else:
-                    distances = face_recognition.face_distance(enc_snap, enc)
-                    best_idx = int(np.argmin(distances))
-                    name = (
-                        name_snap[best_idx]
-                        if distances[best_idx] <= TOLERANCE
-                        else "UNKNOWN"
-                    )
-                cached_face_data.append((name, x1, y1, x2, y2))
-                names_this_frame.append(name)
+            face_tracks = track_faces(face_tracks, rgb, f, time.time())
+            cached_face_data = [(t["name"], *t["box"]) for t in face_tracks]
+            names_this_frame = [t["name"] for t in face_tracks]
 
             for n in [k for k in list(face_timers) if k not in names_this_frame]:
                 face_timers.pop(n, None)
