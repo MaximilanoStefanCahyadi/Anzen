@@ -41,6 +41,8 @@ signal.signal(signal.SIGTERM, _stop)
 signal.signal(signal.SIGINT, _stop)
 
 import cv2
+
+cv2.setNumThreads(2)  # batasi thread OpenCV: CPU, panas & arus lebih rendah di Pi
 import face_recognition
 import numpy as np
 from gpiozero import OutputDevice
@@ -72,6 +74,8 @@ COOLDOWN_DURATION = 5        # detik cooldown setelah pintu terbuka
 REARM_AWAY_TIME = 3.0        # detik wajah harus hilang dari kamera sebelum orang yang sama bisa buka lagi
 HEALTH_PING_INTERVAL = 3     # detik interval kirim system health ke Firebase
 QR_RESCAN_COOLDOWN = 5       # detik sebelum QR yang sama boleh di-scan ulang
+QR_SCAN_EVERY = 2            # scan QR setiap N frame (1 = setiap frame; lebih besar = CPU lebih ringan)
+CAMERA_RETRY_TIME = 10       # detik mencoba membuka kamera lagi sebelum keluar (systemd lalu restart)
 AUTO_EXPIRE_INTERVAL = 60    # detik interval auto-expire token
 
 # --- Keamanan perintah remote & registrasi ---
@@ -978,23 +982,37 @@ def cleanup():
     print("[SYSTEM] Program dihentikan. Sampai jumpa!")
 
 
-try:
-    print("[INFO] Mencari alamat kamera yang valid...")
+def open_camera():
+    """Cari /dev/video0..3 yang benar-benar memberi gambar; kembalikan VideoCapture atau None."""
     for i in range(4):
         temp_cap = cv2.VideoCapture(i, cv2.CAP_V4L2)
         if temp_cap.isOpened():
             ret, _ = temp_cap.read()
             if ret:
-                cap = temp_cap
+                temp_cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 print(f"[SUCCESS] Kamera aktif di /dev/video{i}!")
-                break
+                return temp_cap
         temp_cap.release()
+    return None
 
+
+def wait_for_camera(timeout: float):
+    """Coba open_camera() tiap detik sampai berhasil atau timeout (tanpa restart program)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        found = open_camera()
+        if found is not None or time.monotonic() >= deadline:
+            return found
+        time.sleep(1)
+
+
+try:
+    print("[INFO] Mencari alamat kamera yang valid...")
+    cap = wait_for_camera(CAMERA_RETRY_TIME)
     if cap is None:
         print("[ERROR] Tidak ada satupun kamera yang memberikan gambar. Periksa kabel USB!")
         sys.exit(1)
 
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     print("[INFO] Sistem AI siap. Menunggu wajah atau QR Code...")
 
 
@@ -1004,7 +1022,7 @@ try:
             try:
                 ref_health.set({
                     "last_seen": int(time.time() * 1000),
-                    "camera_active": cap.isOpened(),
+                    "camera_active": cap is not None and cap.isOpened(),
                     "relay_active": relay_pintu is not None,
                     "qr_enabled": QR_ENABLED,
                 })
@@ -1040,8 +1058,16 @@ try:
         # 1. BACA FRAME
         success, img = cap.read()
         if not success:
-            print("[ERROR] Gagal membaca frame kamera. Keluar...")
-            sys.exit(1)
+            # Gangguan singkat (USB / daya): coba buka ulang di dalam program dulu, agar tidak
+            # restart penuh (muat ulang model, GPIO dilepas -> relay bisa berbunyi).
+            print("[WARNING] Gagal membaca frame kamera. Mencoba membuka ulang...")
+            cap.release()
+            cap = None
+            cap = wait_for_camera(CAMERA_RETRY_TIME)
+            if cap is None:
+                print(f"[ERROR] Kamera tidak kembali dalam {CAMERA_RETRY_TIME}s. Keluar...")
+                sys.exit(1)
+            continue
         frame_counter += 1
 
         # 2. INISIALISASI BENDERA AKSES
@@ -1081,7 +1107,12 @@ try:
             else:
                 qr_feedback = (bbox, "AKSES DITOLAK", (0, 0, 255), time.time() + 2)
 
-        if not perintah_buka and not cooldown and QR_ENABLED:
+        if (
+            not perintah_buka
+            and not cooldown
+            and QR_ENABLED
+            and frame_counter % QR_SCAN_EVERY == 0
+        ):
             qr_token, qr_bbox = scan_qr_from_frame(img)
             if qr_token:
                 print(f"\n[QR] 🔍 QR terdeteksi: '{qr_token}'")
