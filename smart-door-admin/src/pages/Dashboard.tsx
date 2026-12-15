@@ -88,7 +88,7 @@ export default function Dashboard() {
     stats.doorStatus.toLowerCase() === "open" ||
     stats.doorStatus.toLowerCase() === "unlocked";
 
-  const { loading: doorLoading, message: doorMessage, toggleDoor } = useDoorControl(user?.email);
+  const { loading: doorLoading, message: doorMessage, status: doorResult, unlockDoor } = useDoorControl(user?.email);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -227,14 +227,14 @@ export default function Dashboard() {
               </span>
             </h2>
             <p className="text-[11px] sm:text-xs text-neutral-dark/55 mt-1 sm:mt-2 max-w-sm">
-              Tap the button below to remotely lock or unlock the front door.
+              Tap the button below to remotely unlock the front door. It locks again by itself.
             </p>
           </div>
 
           <div className="my-5 sm:my-6 flex justify-center">
             <button
-              onClick={() => toggleDoor(isUnlocked)}
-              disabled={doorLoading}
+              onClick={unlockDoor}
+              disabled={doorLoading || isUnlocked}
               className={`h-32 w-32 rounded-full border-[6px] text-xs font-bold flex flex-col items-center justify-center p-3 transition-all duration-300 relative focus:outline-none focus:ring-4 focus:ring-brand-terracotta/20 ${
                 isUnlocked
                   ? "border-brand-sage/20 bg-brand-sage-light text-brand-sage shadow-[0_10px_25px_-5px_rgba(143,168,142,0.15)]"
@@ -248,7 +248,7 @@ export default function Dashboard() {
                   <>
                     <Unlock className="h-8 w-8 stroke-[2.5]" />
                     <span className="text-[9px] tracking-widest font-extrabold uppercase mt-1">Unlocked</span>
-                    <span className="text-[7px] font-bold text-brand-sage/60">Tap to lock</span>
+                    <span className="text-[7px] font-bold text-brand-sage/60">Locks shortly</span>
                   </>
                 ) : (
                   <>
@@ -266,7 +266,7 @@ export default function Dashboard() {
               Status: {stats.doorStatus}
             </span>
             {doorMessage && (
-              <span className="text-[11px] font-extrabold text-brand-sage">{doorMessage}</span>
+              <span className={`text-[11px] font-extrabold ${doorResult === "error" ? "text-brand-terracotta" : "text-brand-sage"}`}>{doorMessage}</span>
             )}
             <Link
               to="/door"

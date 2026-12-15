@@ -342,6 +342,7 @@ ref_queue = db_conn.reference("registration_queue")
 ref_commands = db_conn.reference("door_commands")
 ref_health = db_conn.reference("system_health")
 ref_tokens = db_conn.reference("guest_tokens")
+ref_door_status = db_conn.reference("door_status")  # hanya Pi yang menulis: "Unlocked" / "Closed"
 
 # ==========================================
 # STATE GLOBAL
@@ -351,6 +352,7 @@ known_face_names = []
 known_lock = threading.Lock()
 registration_q = queue.Queue()
 remote_open_ts = 0.0
+remote_open_by = "Admin"  # requestedBy dari perintah OPEN terakhir
 _commands_initial_seen = False
 liveness_enabled = LIVENESS_ENABLED  # diperbarui oleh listener LIVENESS_SETTING_PATH
 
@@ -429,7 +431,7 @@ def handle_door_commands(event):
         return
 
     def proses(key, val, stale):
-        global remote_open_ts
+        global remote_open_ts, remote_open_by
         if not (isinstance(val, dict) and val.get("command") == "OPEN"):
             return
         admin = val.get("requestedBy", "Admin")
@@ -441,6 +443,7 @@ def handle_door_commands(event):
             print(f"\n[CLOUD] ⏭️  Perintah BUKA lama dari {admin} diabaikan (kedaluwarsa).")
             return
         print(f"\n[CLOUD] 🔓 Perintah BUKA dari: {admin}")
+        remote_open_by = str(admin)[:MAX_NAME_LEN * 2]
         remote_open_ts = time.time()
 
     if event.path == "/":
@@ -673,6 +676,19 @@ def push_log_async(payload: dict):
     threading.Thread(target=_push, daemon=True).start()
 
 
+def set_door_status_async(status: str):
+    def _set():
+        try:
+            ref_door_status.set(status)
+        except Exception as e:
+            print(f"[ERROR] Gagal update door_status: {e}")
+
+    threading.Thread(target=_set, daemon=True).start()
+
+
+set_door_status_async("Closed")  # status awal: relay mati saat program mulai
+
+
 def open_door_async(nama: str, metode: str, snapshot: str, claim=None):
     def _run():
         if not relay_lock.acquire(blocking=False):
@@ -688,6 +704,7 @@ def open_door_async(nama: str, metode: str, snapshot: str, claim=None):
                 try:
                     relay_pintu.on()
                     opened = True
+                    set_door_status_async("Unlocked")
                 except Exception as e:
                     print(f"[ERROR] Gagal mengontrol relay: {e}")
 
@@ -710,6 +727,8 @@ def open_door_async(nama: str, metode: str, snapshot: str, claim=None):
                     relay_pintu.off()
             except Exception as e:
                 print(f"[ERROR] Gagal mematikan relay: {e}")
+            if opened:
+                set_door_status_async("Closed")
             relay_lock.release()
 
     threading.Thread(target=_run, daemon=True).start()
@@ -1017,7 +1036,7 @@ try:
             elif not cooldown:
                 perintah_buka = True
                 metode_akses = "Remote Web Override"
-                nama_akses = "Admin"
+                nama_akses = remote_open_by
                 remote_open_ts = 0.0
 
         # 4. KONDISI B: QR CODE

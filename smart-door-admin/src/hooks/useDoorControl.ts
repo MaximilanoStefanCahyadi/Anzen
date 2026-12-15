@@ -1,98 +1,66 @@
 import { useState, useCallback } from "react";
-import { ref, push, set } from "firebase/database";
+import { ref, push, set, onValue } from "firebase/database";
 import { rtdb } from "@/lib/firebase";
 
-type DoorAction = "open" | "close";
+// The door controller (Pi) writes door_status itself once the relay is really on.
+// It may hold a command up to 10 s while a cooldown ends, so wait a bit longer.
+const CONFIRM_TIMEOUT_MS = 15000;
+
+function waitForUnlocked(timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    let unsubscribe: (() => void) | null = null;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      unsubscribe?.();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    unsubscribe = onValue(ref(rtdb!, "door_status"), (snap) => {
+      if (snap.val() === "Unlocked") finish(true);
+    });
+    if (done) unsubscribe(); // callback can fire synchronously from cache
+  });
+}
 
 export function useDoorControl(userEmail: string | null | undefined) {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [status, setStatus] = useState<"idle" | "success" | "error">("idle");
 
-  const autoLock = useCallback(async () => {
+  const unlockDoor = useCallback(async () => {
     if (!rtdb) return;
+    setLoading(true);
+    setMessage(null);
+    setStatus("idle");
+
     try {
-      const doorStatusRef = ref(rtdb, "door_status");
-      await set(doorStatusRef, "Closed");
-      const logsRef = ref(rtdb, "logs");
-      const autoLogRef = push(logsRef);
-      await set(autoLogRef, {
-        event: "Auto-Locked",
+      // Listen first so a fast confirmation is not missed.
+      const confirmed = waitForUnlocked(CONFIRM_TIMEOUT_MS);
+      await set(push(ref(rtdb, "door_commands")), {
+        command: "OPEN",
         timestamp: new Date().toISOString(),
-        user: "System",
-        authenticated: true,
-        method: "Timer",
+        requestedBy: userEmail || "Admin",
+        status: "PENDING",
       });
-    } catch (e) {
-      console.error("Auto-lock error:", e);
-    }
-  }, []);
-
-  const toggleDoor = useCallback(
-    async (isCurrentlyUnlocked: boolean) => {
-      if (!rtdb) return;
-      setLoading(true);
-      setMessage(null);
-      setStatus("idle");
-
-      const doorStatusRef = ref(rtdb, "door_status");
-      const logsRef = ref(rtdb, "logs");
-      const commandsRef = ref(rtdb, "door_commands");
-      const actor = userEmail || "Admin";
-
-      try {
-        if (isCurrentlyUnlocked) {
-          await set(doorStatusRef, "Closed");
-          const cmdRef = push(commandsRef);
-          await set(cmdRef, {
-            command: "CLOSE",
-            timestamp: new Date().toISOString(),
-            requestedBy: actor,
-            status: "PENDING",
-          });
-          const logRef = push(logsRef);
-          await set(logRef, {
-            event: "Manual Lock",
-            timestamp: new Date().toISOString(),
-            user: actor,
-            authenticated: true,
-            method: "Web Console",
-          });
-          setMessage("Door locked.");
-          setStatus("success");
-          setTimeout(() => setMessage(null), 3500);
-        } else {
-          const cmdRef = push(commandsRef);
-          await set(cmdRef, {
-            command: "OPEN",
-            timestamp: new Date().toISOString(),
-            requestedBy: actor,
-            status: "PENDING",
-          });
-          await set(doorStatusRef, "Unlocked");
-          const logRef = push(logsRef);
-          await set(logRef, {
-            event: "Remote Unlock",
-            timestamp: new Date().toISOString(),
-            user: actor,
-            authenticated: true,
-            method: "Web Console",
-          });
-          setMessage("Unlock command sent. Auto-locking in 5s.");
-          setStatus("success");
-          setTimeout(() => setMessage(null), 3500);
-          setTimeout(autoLock, 5000);
-        }
-      } catch (e) {
-        console.error("Door control error:", e);
-        setMessage("Command failed. Check connection.");
+      if (await confirmed) {
+        setMessage("Door unlocked. It locks again by itself.");
+        setStatus("success");
+      } else {
+        setMessage("No response from the door. Check that the door controller is online.");
         setStatus("error");
-      } finally {
-        setLoading(false);
       }
-    },
-    [userEmail, autoLock]
-  );
+    } catch (e) {
+      console.error("Door control error:", e);
+      setMessage("Command failed. Check connection.");
+      setStatus("error");
+    } finally {
+      setLoading(false);
+      setTimeout(() => setMessage(null), 5000);
+    }
+  }, [userEmail]);
 
-  return { loading, message, status, toggleDoor };
+  return { loading, message, status, unlockDoor };
 }

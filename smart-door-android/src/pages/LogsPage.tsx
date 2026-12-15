@@ -28,7 +28,7 @@ interface AccessLog {
   method?: string;
   status?: string;
   reason?: string; // Pi: kenapa liveness gagal
-  event?: string;  // Web console: "Remote Unlock" / "Manual Lock" / "Auto-Locked"
+  event?: string;  // Entri lama dari web console ("Remote Unlock" / "Manual Lock" / "Auto-Locked")
   user?: string;
 }
 
