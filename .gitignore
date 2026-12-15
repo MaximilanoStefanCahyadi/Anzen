@@ -26,6 +26,7 @@ smart-door-admin/!.env.example
 # ==========================================
 ai-controller/users/*
 ai-controller/registered_faces/*
+ai-controller/.venv/
 
 # ==========================================
 # 4. ATURAN UNTUK FOLDER ANDROID
