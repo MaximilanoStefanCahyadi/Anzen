@@ -109,8 +109,6 @@ LIVENESS_MOUTH_DELTA = 0.12  # gerak mulut: celah bibir dalam / lebar mulut
 LIVENESS_ROLL_DELTA = 12.0   # memiringkan kepala ke bahu: derajat perubahan garis kedua mata
 LIVENESS_ALLOW_TILT = False  # True = miring kepala ikut dihitung. RISIKO: memutar FOTO juga lolos
 LIVENESS_MOTION_FRAMES = 2   # frame berturut-turut sebuah gerakan harus bertahan
-LIVENESS_VERIFY_TIME = 3.0   # detik setelah gerakan untuk cek identitas ulang saat wajah kembali diam
-LIVENESS_VERIFY_EVERY = 0.5  # detik minimal antar cek identitas (face encoding berat di Pi)
 LIVENESS_DELTAS = {"turn": LIVENESS_YAW_DELTA, "nod": LIVENESS_PITCH_DELTA, "mouth": LIVENESS_MOUTH_DELTA}
 if LIVENESS_ALLOW_TILT:
     LIVENESS_DELTAS["tilt"] = LIVENESS_ROLL_DELTA
@@ -250,8 +248,6 @@ class MotionCheck:
         self.status = LV_RUNNING
         self.fail_reason = ""
         self.passed_by = ""
-        self.passed_at = 0.0
-        self.last_verify = 0.0
         self.lost_since = None
         self.last_metrics = None
         self.base = None
@@ -314,16 +310,7 @@ class MotionCheck:
         else:
             return self.status
         self.status = LV_PASSED
-        self.passed_at = now
         return self.status
-
-    def at_rest(self, metrics) -> bool:
-        """Mata terbuka dan semua metrik di bawah ambang gerakan (pose netral)."""
-        if metrics is None or self.base is None:
-            return False
-        if metrics["ear"] < self.base["ear"] * self.blink_drop:
-            return False
-        return all(abs(metrics[k] - self.base[k]) < d for k, d in self.deltas.items())
 
     def _blink(self, ear: float) -> bool:
         if ear < self.base["ear"] * self.blink_drop:
@@ -920,23 +907,10 @@ def measure_face(img, box):
     return measure_from_landmarks(lms[0]) if lms else None
 
 
-def verify_identity(img, box, expected_name: str) -> bool:
-    h, w = img.shape[:2]
-    x1, y1, x2, y2 = box
-    x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
-    rgb = np.ascontiguousarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), dtype=np.uint8)
-    encs = face_recognition.face_encodings(rgb, [(y1, x2, y2, x1)], model="small")
-    return bool(encs) and match_name(encs[0]) == expected_name
-
-
 def draw_liveness_overlay(img, ch: MotionCheck, now: float) -> None:
     x1, y1, x2, y2 = ch.box
     cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 255), 2)
-    state = (
-        "calibrating" if ch.calibrating
-        else "verifying identity" if ch.status == LV_PASSED
-        else "checking motion"
-    )
+    state = "calibrating" if ch.calibrating else "checking motion"
     cv2.putText(
         img,
         f"LIVENESS: {state}",
@@ -996,19 +970,10 @@ def process_liveness(img, ch: MotionCheck) -> str:
     status = ch.update(metrics, now)
     draw_liveness_overlay(img, ch, now)
 
+    # Identitas hanya dicek sekali di awal (face recognition sebelum sesi dimulai); wajah
+    # dilacak lewat kotak yang tumpang tindih, jadi gerakan alami langsung membuka pintu.
     if status == LV_PASSED:
-        # Gerakan sudah terlihat. Cek identitas saat wajah kembali diam, bukan di frame
-        # gerakan (wajah menoleh / mulut terbuka sering tidak cocok). Coba tiap frame
-        # sampai cocok (paling sering tiap LIVENESS_VERIFY_EVERY), gagal jika tidak cocok
-        # dalam LIVENESS_VERIFY_TIME.
-        if ch.at_rest(metrics) and now - ch.last_verify >= LIVENESS_VERIFY_EVERY:
-            ch.last_verify = now
-            if verify_identity(img, ch.box, ch.name):
-                return "passed"
-        if now - ch.passed_at > LIVENESS_VERIFY_TIME:
-            ch.fail_reason = "identity_changed"
-            return "failed"
-        return "running"
+        return "passed"
     return "failed" if status == LV_FAILED else "running"
 
 
