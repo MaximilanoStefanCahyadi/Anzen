@@ -10,6 +10,7 @@ Fitur utama:
 """
 
 import base64
+import json
 import math
 import os
 import queue
@@ -91,6 +92,7 @@ REMOTE_PENDING_MAX = 10      # detik; perintah remote yang menunggu cooldown, le
 MAX_NAME_LEN = 40            # panjang maksimum nama registrasi
 MAX_IMAGE_B64 = 3_000_000    # ~2.2 MB gambar; lebih besar ditolak
 REG_DIR = "registered_faces"
+PENDING_LOGS = "pending_logs.jsonl"  # log yang gagal terkirim saat offline; dikirim ulang saat online
 
 # --- Liveness (anti-spoof) untuk Face ID: deteksi gerakan alami, tanpa instruksi di layar ---
 LIVENESS_SETTING_PATH = "settings/liveness_enabled"  # toggle dari webapp (true/false)
@@ -365,7 +367,6 @@ known_lock = threading.Lock()
 registration_q = queue.Queue()
 remote_open_ts = 0.0
 remote_open_by = "Admin"  # requestedBy dari perintah OPEN terakhir
-_commands_initial_seen = False
 liveness_enabled = LIVENESS_ENABLED  # diperbarui oleh listener LIVENESS_SETTING_PATH
 
 
@@ -435,10 +436,6 @@ def _command_timestamp_too_old(val: dict) -> bool:
 
 
 def handle_door_commands(event):
-    global remote_open_ts, _commands_initial_seen
-
-    first_event = not _commands_initial_seen
-    _commands_initial_seen = True
     if event.data is None:
         return
 
@@ -458,10 +455,12 @@ def handle_door_commands(event):
         remote_open_by = str(admin)[:MAX_NAME_LEN * 2]
         remote_open_ts = time.time()
 
+    # path "/" = snapshot saat (re)connect, bukan perintah baru: perintah yang dibuat
+    # selagi Pi offline dibuang, jangan sampai pintu terbuka sendiri saat koneksi pulih.
     if event.path == "/":
         if isinstance(event.data, dict):
             for key, val in event.data.items():
-                proses(key, val, stale=first_event)
+                proses(key, val, stale=True)
     else:
         proses(event.path.lstrip("/"), event.data, stale=False)
 
@@ -678,14 +677,49 @@ def registration_worker():
 threading.Thread(target=registration_worker, daemon=True).start()
 
 
+pending_lock = threading.Lock()
+
+
 def push_log_async(payload: dict):
     def _push():
         try:
             ref_logs.push(payload)
         except Exception as e:
-            print(f"[ERROR] Gagal kirim log: {e}")
+            print(f"[WARNING] Log belum terkirim ({e}), disimpan lokal untuk dikirim ulang.")
+            with pending_lock, open(PENDING_LOGS, "a", encoding="utf-8") as f:
+                f.write(json.dumps(payload) + "\n")
 
     threading.Thread(target=_push, daemon=True).start()
+
+
+def flush_pending_logs() -> None:
+    """Kirim ulang log offline. Berhenti di kegagalan pertama; sisanya tetap disimpan."""
+    with pending_lock:
+        if not os.path.exists(PENDING_LOGS):
+            return
+        with open(PENDING_LOGS, encoding="utf-8") as f:
+            lines = [ln for ln in f if ln.strip()]
+        sent = 0
+        try:
+            for ln in lines:
+                try:
+                    payload = json.loads(ln)
+                except ValueError:
+                    print("[WARNING] Baris log offline rusak dilewati.")  # mis. listrik mati saat menulis
+                else:
+                    ref_logs.push(payload)
+                sent += 1
+        except Exception as e:
+            print(f"[WARNING] Kirim ulang log offline terhenti: {e}")
+        rest = lines[sent:]
+        if rest:
+            with open(PENDING_LOGS + ".tmp", "w", encoding="utf-8") as f:
+                f.writelines(rest)
+            os.replace(PENDING_LOGS + ".tmp", PENDING_LOGS)
+        else:
+            os.remove(PENDING_LOGS)
+        if sent:
+            print(f"[CLOUD] 📤 {sent} log offline terkirim ke Firebase.")
 
 
 def set_door_status_async(status: str):
@@ -998,9 +1032,14 @@ load_faces_from_local()
 # KAMERA & HEALTH LOOP
 # ==========================================
 cap = None
-db_listener = None
-db_listener_commands = None
-db_listener_settings = None
+listeners = {}  # path -> ListenerRegistration aktif, dikelola cloud_loop
+
+
+def close_listener(reg) -> None:
+    try:
+        reg.close()
+    except Exception as e:
+        print(f"[ERROR] Gagal menutup listener Firebase: {e}")
 
 
 def cleanup():
@@ -1021,12 +1060,8 @@ def cleanup():
         cap.release()
     if SHOW_WINDOW:
         cv2.destroyAllWindows()
-    for listener in (db_listener, db_listener_commands, db_listener_settings):
-        if listener is not None:
-            try:
-                listener.close()
-            except Exception as e:
-                print(f"[ERROR] Gagal menutup listener Firebase: {e}")
+    for reg in list(listeners.values()):
+        close_listener(reg)
     print("[SYSTEM] Program dihentikan. Sampai jumpa!")
 
 
@@ -1068,8 +1103,19 @@ try:
     print("[INFO] Sistem AI siap. Menunggu wajah atau QR Code...")
 
 
-    def health_loop():
-        last_err = 0.0
+    LISTEN = {
+        "registration_queue": handle_new_registration,
+        "door_commands": handle_door_commands,
+        LIVENESS_SETTING_PATH: handle_liveness_setting,
+    }
+
+    def cloud_loop():
+        """Health ping + jaga listener + kirim ulang log offline.
+        Tanpa internet, Face ID tetap jalan (QR & remote menolak). Saat online lagi,
+        semua listener disambung ulang: koneksi lama bisa 'menggantung' tanpa error."""
+        # ponytail: putus-sambung lebih singkat dari HEALTH_PING_INTERVAL tidak terdeteksi;
+        # tambahkan timeout baca SSE jika listener terbukti macet setelah blip singkat.
+        online = None  # None = belum pernah dicek
         while True:
             try:
                 ref_health.set({
@@ -1078,18 +1124,30 @@ try:
                     "relay_active": relay_pintu is not None,
                     "qr_enabled": QR_ENABLED,
                 })
+                if not online:
+                    print("[CLOUD] 🌐 Terhubung ke Firebase.")
+                    for path in list(listeners):
+                        reg = listeners.pop(path)
+                        threading.Thread(target=close_listener, args=(reg,), daemon=True).start()
+                online = True
             except Exception as e:
-                if time.monotonic() - last_err >= 60:
-                    print(f"[WARNING] Health ping gagal: {e}")
-                    last_err = time.monotonic()
+                if online is not False:
+                    print(f"[WARNING] 📴 Offline ({e}). Face ID tetap jalan; QR & remote nonaktif.")
+                online = False
+
+            if online:
+                for path, callback in LISTEN.items():
+                    reg = listeners.get(path)
+                    if reg is None or not reg._thread.is_alive():
+                        try:
+                            listeners[path] = db_conn.reference(path).listen(callback)
+                        except Exception as e:
+                            print(f"[WARNING] Listener {path} gagal tersambung: {e}")
+                flush_pending_logs()
             time.sleep(HEALTH_PING_INTERVAL)
 
 
-    threading.Thread(target=health_loop, daemon=True).start()
-
-    db_listener = ref_queue.listen(handle_new_registration)
-    db_listener_commands = ref_commands.listen(handle_door_commands)
-    db_listener_settings = db_conn.reference(LIVENESS_SETTING_PATH).listen(handle_liveness_setting)
+    threading.Thread(target=cloud_loop, daemon=True).start()
 
 
     # ==========================================

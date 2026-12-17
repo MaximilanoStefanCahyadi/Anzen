@@ -31,3 +31,4 @@ ai-controller/registered_faces/*
 # 4. ATURAN UNTUK FOLDER ANDROID
 # ==========================================
 smart-door-android/node_modules/
+ai-controller/pending_logs.jsonl*
